@@ -18,15 +18,20 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
+from functools import partial
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from llm_benchmark.config import load_config
+from llm_benchmark.rag import run_service as rag_run_service
+from llm_benchmark.rag.run_config import load_rag_run_config
 from llm_benchmark.runner import execute_benchmark
 from llm_benchmark.trace import InMemoryTraceRecorder, TraceFamily
+from llm_benchmark.trace_storage import JsonlTraceRecorder
 
 GOLDEN_DIR = Path(__file__).parent / "fixtures" / "traces"
 FIXED_TIMESTAMP = "2026-11-26T12:00:00+00:00"
@@ -92,3 +97,49 @@ def test_mcq_golden_trace(
         "scenario_completed",
     }
     assert_matches_golden(request, actual, "mcq_golden.jsonl")
+
+
+def test_rag_golden_trace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    # Fixed run ID, injected trace clocks and a fixed latency clock in the suite.
+    monkeypatch.setattr(
+        "llm_benchmark.rag.run_service.uuid4",
+        lambda: SimpleNamespace(hex="0" * 32),
+    )
+    monkeypatch.setattr(
+        "llm_benchmark.rag.run_service.JsonlTraceRecorder",
+        partial(
+            JsonlTraceRecorder,
+            clock=lambda: FIXED_TIMESTAMP,
+            monotonic=fixed_monotonic(),
+        ),
+    )
+    monkeypatch.setattr(
+        "llm_benchmark.rag.suite.time",
+        SimpleNamespace(perf_counter=fixed_monotonic(step_seconds=0.125)),
+    )
+    suite = Path(__file__).parents[1] / "examples/rag/policy_qa_smoke.json"
+    (tmp_path / "suite.json").write_bytes(suite.read_bytes())
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "suite_path": "suite.json",
+                "retriever": "bm25",
+                "k": 2,
+                "max_context_chars": 2000,
+                "provider": "synthetic",
+                "output_dir": "runs",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    run_dir, _ = rag_run_service.run_rag_benchmark(load_rag_run_config(config_path))
+
+    actual = (run_dir / "trace.jsonl").read_text(encoding="utf-8")
+    assert_matches_golden(request, actual, "rag_golden.jsonl")

@@ -12,6 +12,8 @@ from ..providers import JsonTransport
 from ..retrieval.embedding_runtime import collect_embedding_runtime
 from ..retrieval.factory import build_retriever
 from ..retrieval.run_config import build_retrieval_profile
+from ..trace import TraceEventType, TraceFamily, TracePayload
+from ..trace_storage import JsonlTraceRecorder
 from .answer_schema import ANSWER_SCHEMA_VERSION
 from .artifacts import RagArtifactWriter, serialize_rag_case
 from .dataset import load_rag_dataset
@@ -126,10 +128,10 @@ def execute_rag_benchmark(
         "completed_case_count": 0,
     }
     writer = None
+    trace: JsonlTraceRecorder | None = None
     embedder = None
-    retrieval_latencies: dict[str, float] = {}
     rows: list[dict[str, object]] = []
-    generation_latencies: dict[str, float] = {}
+    trace_model = config.model.model_id if config.model is not None else None
 
     def update_embedding_statistics():
         if embedder is not None:
@@ -144,12 +146,11 @@ def execute_rag_benchmark(
         writer.write_json("manifest.json", manifest)
 
     def save_case(case):
-        query_id = case.result.query_id
         row = serialize_rag_case(
             case,
             run_id=run_id,
-            retrieval_latency_ms=retrieval_latencies.get(query_id),
-            generation_latency_ms=generation_latencies.get(query_id),
+            retrieval_latency_ms=case.retrieval_latency_ms,
+            generation_latency_ms=case.generation_latency_ms,
         )
         writer.append_result(row)
         rows.append(row)
@@ -164,10 +165,27 @@ def execute_rag_benchmark(
                 flush=True,
             )
 
+    def record_trace(
+        event_type: TraceEventType, query_id: str, payload: TracePayload
+    ) -> None:
+        trace.record(
+            event_type,
+            run_id=run_id,
+            sample_id=query_id,
+            model=trace_model,
+            data=payload,
+        )
+
+    def update_trace_status() -> None:
+        # Persistence of the recorded events, not completion of the run.
+        if trace is not None:
+            manifest["trace_status"] = "complete" if trace.complete else "incomplete"
+
     def mark_failed(error_code: str) -> None:
         if writer is None:
             return
         manifest.update(status="failed", completed_at=_now(), error_code=error_code)
+        update_trace_status()
         try:
             update_embedding_statistics()
             writer.write_json("manifest.json", manifest)
@@ -176,6 +194,10 @@ def execute_rag_benchmark(
 
     try:
         writer = RagArtifactWriter(loaded.output_dir / run_id)
+        trace = JsonlTraceRecorder(
+            writer.directory / "trace.jsonl", family=TraceFamily.RAG
+        )
+        update_trace_status()
         writer.write_json("manifest.json", manifest)
 
         built = build_retriever(
@@ -187,46 +209,35 @@ def execute_rag_benchmark(
         update_embedding_statistics()
         writer.write_json("manifest.json", manifest)
 
-        class TimedRetriever:
-            def retrieve(self, query, *, top_k):
-                before = time.perf_counter()
-                result = built.retriever.retrieve(query, top_k=top_k)
-                retrieval_latencies[query.query_id] = (
-                    time.perf_counter() - before
-                ) * 1000
-                return result
-
-        class TimedProvider:
-            def generate(self, request):
-                before = time.perf_counter()
-                try:
-                    return provider.generate(request)
-                finally:
-                    generation_latencies[request.query.query_id] = (
-                        time.perf_counter() - before
-                    ) * 1000
-
+        # Retrieval and generation latency are measured once, inside the suite.
         result = run_rag_suite(
             chunks=dataset.chunks,
             scenarios=dataset.scenarios,
-            retriever=TimedRetriever(),
-            provider=TimedProvider(),
+            retriever=built.retriever,
+            provider=provider,
             k=config.k,
             max_context_chars=config.max_context_chars,
             on_case_completed=save_case,
+            on_trace_event=record_trace,
+            provider_label=config.provider,
         )
         summary = {
             **summarize_rag(scenarios=dataset.scenarios, cases=result.cases),
             "run_id": run_id,
             "model_load_ms": built.model_load_ms,
             "index_build_ms": built.index_build_ms,
-            "retrieval_total_ms": sum(retrieval_latencies.values()),
-            "generation_total_ms": sum(generation_latencies.values()),
+            "retrieval_total_ms": sum(
+                case.retrieval_latency_ms or 0.0 for case in result.cases
+            ),
+            "generation_total_ms": sum(
+                case.generation_latency_ms or 0.0 for case in result.cases
+            ),
             "wall_time_ms": (time.perf_counter() - started) * 1000,
         }
         writer.write_json("summary.json", summary)
         update_embedding_statistics()
         manifest.update(status="completed", completed_at=_now())
+        update_trace_status()
         writer.write_json("manifest.json", manifest)
         return RagPipelineExecution(
             run_dir=writer.directory,

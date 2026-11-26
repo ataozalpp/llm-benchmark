@@ -17,6 +17,12 @@ def isolate_database_url_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--run-network", action="store_true", default=False)
+    parser.addoption(
+        "--update-golden",
+        action="store_true",
+        default=False,
+        help="Rewrite golden trace fixtures; review the diff before committing.",
+    )
 
 
 def pytest_collection_modifyitems(

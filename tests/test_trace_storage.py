@@ -11,6 +11,7 @@ from llm_benchmark.trace import (
     ScenarioStarted,
     TraceError,
     TraceEventType,
+    TraceFamily,
 )
 from llm_benchmark.trace_storage import JsonlTraceRecorder, JsonlTraceWriter
 
@@ -45,7 +46,7 @@ def test_writer_requires_existing_parent_directory(tmp_path: Path) -> None:
 def test_writer_appends_events_in_call_order(tmp_path: Path) -> None:
     path = tmp_path / "trace.jsonl"
     writer = JsonlTraceWriter(path)
-    recorder = InMemoryTraceRecorder(clock=lambda: "2026-11-24T10:00:00+00:00")
+    recorder = InMemoryTraceRecorder(family=TraceFamily.RAG, clock=lambda: "2026-11-24T10:00:00+00:00")
 
     first = recorder.record(
         TraceEventType.RETRIEVAL_QUERY,
@@ -80,7 +81,7 @@ def test_writer_appends_events_in_call_order(tmp_path: Path) -> None:
 def test_writer_persists_only_sanitized_event_data(tmp_path: Path) -> None:
     path = tmp_path / "trace.jsonl"
     writer = JsonlTraceWriter(path)
-    event = InMemoryTraceRecorder().record(
+    event = InMemoryTraceRecorder(family=TraceFamily.RAG).record(
         TraceEventType.ERROR,
         run_id="run-1",
         sample_id="soru-ç",
@@ -115,7 +116,7 @@ def test_invalid_event_does_not_change_existing_trace(
 ) -> None:
     path = tmp_path / "trace.jsonl"
     writer = JsonlTraceWriter(path)
-    recorder = InMemoryTraceRecorder()
+    recorder = InMemoryTraceRecorder(family=TraceFamily.RAG)
 
     valid = recorder.record(
         TraceEventType.SCENARIO_STARTED,
@@ -145,7 +146,7 @@ def test_io_failure_is_reported_and_disables_further_appends(
 ) -> None:
     path = tmp_path / "trace.jsonl"
     writer = JsonlTraceWriter(path)
-    event = InMemoryTraceRecorder().record(
+    event = InMemoryTraceRecorder(family=TraceFamily.RAG).record(
         TraceEventType.SCENARIO_STARTED,
         run_id="run-1",
         data=ScenarioStarted(),
@@ -181,6 +182,7 @@ def test_recorder_appends_each_event_immediately(tmp_path: Path) -> None:
     ticks = iter([1.0, 1.5])
     recorder = JsonlTraceRecorder(
         path,
+        family=TraceFamily.RAG,
         clock=lambda: "2026-11-26T10:00:00+00:00",
         monotonic=lambda: next(ticks),
     )
@@ -212,7 +214,7 @@ def test_recorder_does_not_overwrite_existing_trace(tmp_path: Path) -> None:
     path = tmp_path / "trace.jsonl"
     path.write_text("existing\n", encoding="utf-8")
 
-    recorder = JsonlTraceRecorder(path)
+    recorder = JsonlTraceRecorder(path, family=TraceFamily.RAG)
     recorder.record(TraceEventType.ERROR, run_id="run-1", data=TraceError())
 
     assert recorder.complete is False
@@ -225,7 +227,7 @@ def test_recorder_io_failure_marks_trace_incomplete_without_raising(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path = tmp_path / "trace.jsonl"
-    recorder = JsonlTraceRecorder(path)
+    recorder = JsonlTraceRecorder(path, family=TraceFamily.RAG)
     recorder.record(TraceEventType.ERROR, run_id="run-1", data=TraceError(stage="a"))
     original_open = Path.open
 
@@ -247,7 +249,7 @@ def test_recorder_io_failure_marks_trace_incomplete_without_raising(
 
 def test_recorder_invalid_payload_is_a_programming_error(tmp_path: Path) -> None:
     path = tmp_path / "trace.jsonl"
-    recorder = JsonlTraceRecorder(path)
+    recorder = JsonlTraceRecorder(path, family=TraceFamily.RAG)
 
     with pytest.raises(TypeError, match="not allowed"):
         recorder.record(

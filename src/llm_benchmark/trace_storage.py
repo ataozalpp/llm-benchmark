@@ -12,6 +12,7 @@ from .trace import (
     TraceEvent,
     TraceEventBuilder,
     TraceEventType,
+    TraceFamily,
     TracePayload,
     serialize_trace_event,
     utc_now,
@@ -68,10 +69,14 @@ class JsonlTraceRecorder:
         self,
         path: Path,
         *,
+        family: TraceFamily,
         clock: Callable[[], str] = utc_now,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._builder = TraceEventBuilder(clock=clock, monotonic=monotonic)
+        self._builder = TraceEventBuilder(
+            family=family, clock=clock, monotonic=monotonic
+        )
+        self.family = family
         self._events: list[TraceEvent] = []
         self._writer: JsonlTraceWriter | None
         try:

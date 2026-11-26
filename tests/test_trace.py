@@ -13,14 +13,16 @@ from llm_benchmark.trace import (
     McqEvaluation,
     McqModelRequest,
     McqModelResponse,
+    McqScenarioCompleted,
     RetrievalQuery,
     RetrievalResult,
-    ScenarioCompleted,
     ScenarioStarted,
     ToolFinalAnswer,
+    ToolModelRequest,
     TraceError,
     TraceEvent,
     TraceEventType,
+    TraceFamily,
     all_payload_types,
     allowed_payloads,
     payload_fields,
@@ -86,7 +88,7 @@ def _field_id(value: object) -> str:
 
 
 def test_in_memory_trace_recorder_preserves_event_order() -> None:
-    recorder = InMemoryTraceRecorder(clock=lambda: TIMESTAMP)
+    recorder = InMemoryTraceRecorder(family=TraceFamily.MCQ, clock=lambda: TIMESTAMP)
 
     first = recorder.record(
         TraceEventType.SCENARIO_STARTED,
@@ -109,7 +111,7 @@ def test_in_memory_trace_recorder_preserves_event_order() -> None:
 
 
 def test_trace_recorder_uses_injected_clock() -> None:
-    recorder = InMemoryTraceRecorder(clock=lambda: TIMESTAMP)
+    recorder = InMemoryTraceRecorder(family=TraceFamily.MCQ, clock=lambda: TIMESTAMP)
 
     event = recorder.record(
         TraceEventType.SCENARIO_STARTED, run_id="run-1", data=ScenarioStarted()
@@ -120,7 +122,7 @@ def test_trace_recorder_uses_injected_clock() -> None:
 
 def test_trace_event_and_typed_payload_are_frozen() -> None:
     data = McqModelResponse(request_status="succeeded")
-    event = InMemoryTraceRecorder().record(
+    event = InMemoryTraceRecorder(family=TraceFamily.MCQ).record(
         TraceEventType.MODEL_RESPONSE, run_id="run-1", data=data
     )
 
@@ -138,7 +140,7 @@ def test_trace_event_and_typed_payload_are_frozen() -> None:
     ],
 )
 def test_trace_redacts_absolute_path_identifiers(identifier: str, field: str) -> None:
-    event = InMemoryTraceRecorder().record(
+    event = InMemoryTraceRecorder(family=TraceFamily.MCQ).record(
         TraceEventType.SCENARIO_STARTED,
         run_id="run-1",
         sample_id=identifier if field == "sample_id" else "sample-1",
@@ -152,7 +154,7 @@ def test_trace_redacts_absolute_path_identifiers(identifier: str, field: str) ->
 
 def test_elapsed_ms_is_relative_to_scenario_start_on_monotonic_clock() -> None:
     ticks = iter([100.0, 100.25, 100.75, 200.0, 200.5, 300.0])
-    recorder = InMemoryTraceRecorder(clock=lambda: TIMESTAMP, monotonic=lambda: next(ticks))
+    recorder = InMemoryTraceRecorder(family=TraceFamily.MCQ, clock=lambda: TIMESTAMP, monotonic=lambda: next(ticks))
 
     def record(event_type: TraceEventType, data: object, sample: str | None) -> TraceEvent:
         return recorder.record(
@@ -161,7 +163,7 @@ def test_elapsed_ms_is_relative_to_scenario_start_on_monotonic_clock() -> None:
 
     started = record(TraceEventType.SCENARIO_STARTED, ScenarioStarted(), "s1")
     request = record(TraceEventType.MODEL_REQUEST, McqModelRequest(), "s1")
-    completed = record(TraceEventType.SCENARIO_COMPLETED, ScenarioCompleted(), "s1")
+    completed = record(TraceEventType.SCENARIO_COMPLETED, McqScenarioCompleted(), "s1")
     restarted = record(TraceEventType.SCENARIO_STARTED, ScenarioStarted(), "s2")
     second = record(TraceEventType.MODEL_REQUEST, McqModelRequest(), "s2")
     unscoped = record(TraceEventType.ERROR, TraceError(), None)
@@ -175,7 +177,7 @@ def test_elapsed_ms_is_relative_to_scenario_start_on_monotonic_clock() -> None:
 
 
 def test_elapsed_ms_is_null_before_any_scenario_start() -> None:
-    event = InMemoryTraceRecorder().record(
+    event = InMemoryTraceRecorder(family=TraceFamily.MCQ).record(
         TraceEventType.MODEL_REQUEST,
         run_id="run-1",
         sample_id="never-started",
@@ -187,7 +189,7 @@ def test_elapsed_ms_is_null_before_any_scenario_start() -> None:
 
 def test_elapsed_ms_is_tracked_per_sample_and_model() -> None:
     ticks = count(start=0.0, step=1.0)
-    recorder = InMemoryTraceRecorder(monotonic=lambda: next(ticks))
+    recorder = InMemoryTraceRecorder(family=TraceFamily.MCQ, monotonic=lambda: next(ticks))
 
     recorder.record(
         TraceEventType.SCENARIO_STARTED,
@@ -244,7 +246,7 @@ MISMATCHED = [
 )
 def test_wrong_payload_is_rejected(event_type: TraceEventType, payload_type: type) -> None:
     with pytest.raises(TypeError, match="not allowed"):
-        InMemoryTraceRecorder().record(event_type, run_id="r", data=payload_type())
+        InMemoryTraceRecorder(family=TraceFamily.MCQ).record(event_type, run_id="r", data=payload_type())
 
     event = _direct_event(payload_type(), event_type=event_type)
     with pytest.raises(TypeError, match="not allowed"):
@@ -254,7 +256,110 @@ def test_wrong_payload_is_rejected(event_type: TraceEventType, payload_type: typ
 @pytest.mark.parametrize("payload", [object(), None, {"stage": "x"}])
 def test_non_payload_values_are_rejected(payload: object) -> None:
     with pytest.raises(TypeError, match="not allowed"):
-        InMemoryTraceRecorder().record(TraceEventType.ERROR, run_id="r", data=payload)  # type: ignore[arg-type]
+        InMemoryTraceRecorder(family=TraceFamily.MCQ).record(TraceEventType.ERROR, run_id="r", data=payload)  # type: ignore[arg-type]
+
+
+# --- Families ----------------------------------------------------------------
+
+FAMILY_EVENTS = {
+    TraceFamily.MCQ: {
+        TraceEventType.SCENARIO_STARTED,
+        TraceEventType.MODEL_REQUEST,
+        TraceEventType.MODEL_RESPONSE,
+        TraceEventType.TASK_EVALUATION,
+        TraceEventType.SCENARIO_COMPLETED,
+        TraceEventType.ERROR,
+    },
+    TraceFamily.RAG: {
+        TraceEventType.SCENARIO_STARTED,
+        TraceEventType.RETRIEVAL_QUERY,
+        TraceEventType.RETRIEVAL_RESULT,
+        TraceEventType.MODEL_REQUEST,
+        TraceEventType.MODEL_RESPONSE,
+        TraceEventType.FINAL_ANSWER,
+        TraceEventType.TASK_EVALUATION,
+        TraceEventType.SCENARIO_COMPLETED,
+        TraceEventType.ERROR,
+    },
+    TraceFamily.TOOL: {
+        TraceEventType.SCENARIO_STARTED,
+        TraceEventType.MODEL_REQUEST,
+        TraceEventType.MODEL_RESPONSE,
+        TraceEventType.TOOL_CALL,
+        TraceEventType.TOOL_RESULT,
+        TraceEventType.FINAL_ANSWER,
+        TraceEventType.TASK_EVALUATION,
+        TraceEventType.SCENARIO_COMPLETED,
+        TraceEventType.ERROR,
+    },
+}
+
+
+@pytest.mark.parametrize("payload_type", all_payload_types(), ids=lambda t: t.__name__)
+def test_every_payload_declares_its_families(payload_type: type) -> None:
+    assert isinstance(payload_type.families, frozenset)
+    assert payload_type.families
+    assert payload_type.families <= set(TraceFamily)
+    assert "families" not in payload_fields(payload_type)
+
+
+@pytest.mark.parametrize("family", list(TraceFamily))
+def test_every_family_has_a_payload_for_each_of_its_events(family: TraceFamily) -> None:
+    covered = {
+        event_type
+        for event_type in TraceEventType
+        if any(family in p.families for p in allowed_payloads(event_type))
+    }
+
+    assert covered == FAMILY_EVENTS[family]
+
+
+FOREIGN = [
+    (family, event_type, payload_type)
+    for family in TraceFamily
+    for event_type in TraceEventType
+    for payload_type in allowed_payloads(event_type)
+    if family not in payload_type.families
+]
+
+
+@pytest.mark.parametrize(
+    ("family", "event_type", "payload_type"),
+    FOREIGN,
+    ids=[f"{f.value}-{e.value}-{p.__name__}" for f, e, p in FOREIGN],
+)
+def test_recorder_rejects_payloads_of_other_families(
+    family: TraceFamily, event_type: TraceEventType, payload_type: type
+) -> None:
+    recorder = InMemoryTraceRecorder(family=family)
+
+    with pytest.raises(TypeError, match="does not belong"):
+        recorder.record(event_type, run_id="r", data=payload_type())
+    assert recorder.events() == ()
+
+
+def test_rag_recorder_rejects_tool_model_request() -> None:
+    recorder = InMemoryTraceRecorder(family=TraceFamily.RAG)
+
+    with pytest.raises(TypeError, match="ToolModelRequest does not belong to the rag"):
+        recorder.record(
+            TraceEventType.MODEL_REQUEST, run_id="r", data=ToolModelRequest(turn=1)
+        )
+
+
+def test_shared_payloads_are_accepted_by_every_family() -> None:
+    for family in TraceFamily:
+        recorder = InMemoryTraceRecorder(family=family)
+        recorder.record(TraceEventType.SCENARIO_STARTED, run_id="r", data=ScenarioStarted())
+        recorder.record(TraceEventType.ERROR, run_id="r", data=TraceError())
+
+        assert len(recorder.events()) == 2
+
+
+@pytest.mark.parametrize("family", ["rag", None, 1])
+def test_recorder_requires_a_trace_family(family: object) -> None:
+    with pytest.raises(TypeError, match="TraceFamily"):
+        InMemoryTraceRecorder(family=family)  # type: ignore[arg-type]
 
 
 # --- Serializer --------------------------------------------------------------

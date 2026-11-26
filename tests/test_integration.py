@@ -16,6 +16,7 @@ from llm_benchmark.trace import (
     TraceError,
     TraceEvent,
     TraceEventType,
+    TraceFamily,
 )
 
 
@@ -70,6 +71,8 @@ class AuthoritativeTaskAdapter:
 
 
 class FailingTraceRecorder:
+    family = TraceFamily.MCQ
+
     def record(self, *args: object, **kwargs: object) -> TraceEvent:
         del args, kwargs
         raise OSError("trace recorder failed")
@@ -104,6 +107,8 @@ class StaticProvider:
 
 
 class UnsafeTraceRecorder:
+    family = TraceFamily.MCQ
+
     def __init__(self) -> None:
         self._events: list[TraceEvent] = []
 
@@ -214,7 +219,7 @@ def test_runner_records_expected_trace_event_order(
             "dataset.sample_size=1",
         ],
     )
-    recorder = InMemoryTraceRecorder(clock=lambda: "2026-09-01T10:00:00+00:00")
+    recorder = InMemoryTraceRecorder(family=TraceFamily.MCQ, clock=lambda: "2026-09-01T10:00:00+00:00")
 
     execute_benchmark(
         config,
@@ -252,7 +257,7 @@ def test_request_failed_outcome_completes_trace_scenario(
             "dataset.sample_size=1",
         ],
     )
-    recorder = InMemoryTraceRecorder(clock=lambda: "2026-09-01T10:00:00+00:00")
+    recorder = InMemoryTraceRecorder(family=TraceFamily.MCQ, clock=lambda: "2026-09-01T10:00:00+00:00")
 
     execution = execute_benchmark(
         config,
@@ -368,7 +373,7 @@ def test_each_execution_uses_a_fresh_trace_recorder(tmp_path: Path) -> None:
     recorders: list[InMemoryTraceRecorder] = []
 
     def factory() -> InMemoryTraceRecorder:
-        recorder = InMemoryTraceRecorder(clock=lambda: "2026-09-01T10:00:00+00:00")
+        recorder = InMemoryTraceRecorder(family=TraceFamily.MCQ, clock=lambda: "2026-09-01T10:00:00+00:00")
         recorders.append(recorder)
         return recorder
 
@@ -605,3 +610,30 @@ def test_task_prompt_hash_affects_run_fingerprint(
         default_execution.summary["run_fingerprint"]
         != custom_execution.summary["run_fingerprint"]
     )
+
+
+def test_runner_replaces_recorder_of_another_family(tmp_path: Path) -> None:
+    config = load_config(
+        Path("configs/mock_smoke.yaml"),
+        [
+            f"output_dir={json.dumps(str(tmp_path))}",
+            'dataset.sample_ids=["q01"]',
+            "dataset.sample_size=1",
+        ],
+    )
+    foreign = InMemoryTraceRecorder(family=TraceFamily.RAG)
+
+    execution = execute_benchmark(config, trace_recorder_factory=lambda: foreign)
+
+    assert foreign.events() == ()
+    rows = [
+        json.loads(line)
+        for line in (execution.run_dir / "trace.jsonl").read_text("utf-8").splitlines()
+    ]
+    assert [row["event_type"] for row in rows[:5]] == [
+        "scenario_started",
+        "model_request",
+        "model_response",
+        "task_evaluation",
+        "scenario_completed",
+    ]

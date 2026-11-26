@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from functools import cache
 from pathlib import PurePosixPath, PureWindowsPath
-from typing import Protocol, Union, get_args, get_origin, get_type_hints
+from typing import ClassVar, Protocol, Union, get_args, get_origin, get_type_hints
 
 TRACE_SCHEMA_VERSION = 2
 MAX_TRACE_STRING_LENGTH = 256
@@ -71,6 +71,20 @@ class TraceEventType(StrEnum):
     ERROR = "error"
 
 
+class TraceFamily(StrEnum):
+    """Evaluation family that owns a recorder and the payloads it may record."""
+
+    MCQ = "mcq"
+    RAG = "rag"
+    TOOL = "tool"
+
+
+_ALL_FAMILIES = frozenset(TraceFamily)
+_MCQ = frozenset({TraceFamily.MCQ})
+_RAG = frozenset({TraceFamily.RAG})
+_TOOL = frozenset({TraceFamily.TOOL})
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -81,23 +95,27 @@ def utc_now() -> str:
 
 @dataclass(frozen=True)
 class ScenarioStarted:
+    families: ClassVar[frozenset[TraceFamily]] = _ALL_FAMILIES
     provider: str | None = None
     task_type: str | None = None
 
 
 @dataclass(frozen=True)
 class RetrievalQuery:
+    families: ClassVar[frozenset[TraceFamily]] = _RAG
     requested_k: int | None = _count()
 
 
 @dataclass(frozen=True)
 class RetrievalResult:
+    families: ClassVar[frozenset[TraceFamily]] = _RAG
     retrieved_chunk_count: int | None = _count()
     latency_ms: float | None = None
 
 
 @dataclass(frozen=True)
 class McqModelRequest:
+    families: ClassVar[frozenset[TraceFamily]] = _MCQ
     provider: str | None = None
     reasoning_mode: str | None = None
     output_budget_provenance: str | None = None
@@ -105,6 +123,7 @@ class McqModelRequest:
 
 @dataclass(frozen=True)
 class RagModelRequest:
+    families: ClassVar[frozenset[TraceFamily]] = _RAG
     provider: str | None = None
     context_chunk_count: int | None = _count()
     context_char_count: int | None = _count()
@@ -112,11 +131,13 @@ class RagModelRequest:
 
 @dataclass(frozen=True)
 class ToolModelRequest:
+    families: ClassVar[frozenset[TraceFamily]] = _TOOL
     turn: int | None = _count()
 
 
 @dataclass(frozen=True)
 class McqModelResponse:
+    families: ClassVar[frozenset[TraceFamily]] = _MCQ
     request_status: str | None = None
     input_tokens: int | None = None
     total_output_tokens: int | None = None
@@ -130,6 +151,7 @@ class McqModelResponse:
 
 @dataclass(frozen=True)
 class RagModelResponse:
+    families: ClassVar[frozenset[TraceFamily]] = _RAG
     request_status: str | None = None
     finish_reason: str | None = None
     input_tokens: int | None = _count()
@@ -139,6 +161,7 @@ class RagModelResponse:
 
 @dataclass(frozen=True)
 class ToolModelResponse:
+    families: ClassVar[frozenset[TraceFamily]] = _TOOL
     request_status: str | None = None
     error_type: str | None = None
     normalization_error_type: str | None = None
@@ -147,12 +170,14 @@ class ToolModelResponse:
 
 @dataclass(frozen=True)
 class ToolCall:
+    families: ClassVar[frozenset[TraceFamily]] = _TOOL
     call_id: str | None = None
     tool_name: str | None = None
 
 
 @dataclass(frozen=True)
 class ToolResult:
+    families: ClassVar[frozenset[TraceFamily]] = _TOOL
     call_id: str | None = None
     tool_name: str | None = None
     tool_status: str | None = None
@@ -162,6 +187,7 @@ class ToolResult:
 
 @dataclass(frozen=True)
 class RagFinalAnswer:
+    families: ClassVar[frozenset[TraceFamily]] = _RAG
     parse_status: str | None = None
     citation_count: int | None = _count()
     abstained: bool | None = None
@@ -171,21 +197,26 @@ class RagFinalAnswer:
 class ToolFinalAnswer:
     """Marks that the loop produced a final response; the text is never traced."""
 
+    families: ClassVar[frozenset[TraceFamily]] = _TOOL
+
 
 @dataclass(frozen=True)
 class McqEvaluation:
+    families: ClassVar[frozenset[TraceFamily]] = _MCQ
     evaluation_status: str | None = None
     is_correct: bool | None = None
 
 
 @dataclass(frozen=True)
 class RagEvaluation:
+    families: ClassVar[frozenset[TraceFamily]] = _RAG
     evaluation_status: str | None = None
     answer_exact_match: bool | None = None
 
 
 @dataclass(frozen=True)
 class ToolEvaluation:
+    families: ClassVar[frozenset[TraceFamily]] = _TOOL
     tool_necessity: str | None = None
     trajectory_error: str | None = None
     matched_trajectory_index: int | None = _count()
@@ -196,6 +227,7 @@ class ToolEvaluation:
 
 @dataclass(frozen=True)
 class McqScenarioCompleted:
+    families: ClassVar[frozenset[TraceFamily]] = _MCQ
     request_status: str | None = None
     parse_status: str | None = None
     evaluation_status: str | None = None
@@ -203,11 +235,13 @@ class McqScenarioCompleted:
 
 @dataclass(frozen=True)
 class ScenarioCompleted:
+    families: ClassVar[frozenset[TraceFamily]] = frozenset({TraceFamily.RAG, TraceFamily.TOOL})
     stop_reason: str | None = None
 
 
 @dataclass(frozen=True)
 class TraceError:
+    families: ClassVar[frozenset[TraceFamily]] = _ALL_FAMILIES
     stage: str | None = None
     error_type: str | None = None
 
@@ -286,6 +320,8 @@ class TraceEvent:
 
 
 class TraceRecorder(Protocol):
+    family: TraceFamily
+
     def record(
         self,
         event_type: TraceEventType,
@@ -311,15 +347,20 @@ class TraceEventBuilder:
 
     ``elapsed_ms`` is measured with the injected monotonic clock from the most
     recent ``scenario_started`` event of the same ``(sample_id, model)``; it is
-    null for events outside a started scenario.
+    null for events outside a started scenario. A builder belongs to one
+    family and rejects payloads of other families as programming errors.
     """
 
     def __init__(
         self,
         *,
+        family: TraceFamily,
         clock: Callable[[], str] = utc_now,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
+        if not isinstance(family, TraceFamily):
+            raise TypeError("trace recorder family must be a TraceFamily")
+        self.family = family
         self._clock = clock
         self._monotonic = monotonic
         self._sequence = 0
@@ -339,6 +380,11 @@ class TraceEventBuilder:
         if type(data) not in _PAYLOADS_BY_EVENT[event_type]:
             raise TypeError(
                 f"payload {type(data).__name__} is not allowed for {event_type.value}"
+            )
+        if self.family not in type(data).families:
+            raise TypeError(
+                f"payload {type(data).__name__} does not belong to the "
+                f"{self.family.value} trace family"
             )
 
         now = self._monotonic()
@@ -375,10 +421,14 @@ class InMemoryTraceRecorder:
     def __init__(
         self,
         *,
+        family: TraceFamily,
         clock: Callable[[], str] = utc_now,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._builder = TraceEventBuilder(clock=clock, monotonic=monotonic)
+        self._builder = TraceEventBuilder(
+            family=family, clock=clock, monotonic=monotonic
+        )
+        self.family = family
         self._events: list[TraceEvent] = []
 
     def record(

@@ -26,7 +26,7 @@ import pytest
 
 from llm_benchmark.config import load_config
 from llm_benchmark.runner import execute_benchmark
-from llm_benchmark.trace import InMemoryTraceRecorder
+from llm_benchmark.trace import InMemoryTraceRecorder, TraceFamily
 
 GOLDEN_DIR = Path(__file__).parent / "fixtures" / "traces"
 FIXED_TIMESTAMP = "2026-11-26T12:00:00+00:00"
@@ -77,6 +77,7 @@ def test_mcq_golden_trace(
     execution = execute_benchmark(
         config,
         trace_recorder_factory=lambda: InMemoryTraceRecorder(
+            family=TraceFamily.MCQ,
             clock=lambda: FIXED_TIMESTAMP, monotonic=fixed_monotonic()
         ),
     )

@@ -18,7 +18,7 @@ from llm_benchmark.providers import (
 )
 from llm_benchmark.runner import _evaluate
 from llm_benchmark.storage import append_result
-from llm_benchmark.trace import InMemoryTraceRecorder
+from llm_benchmark.trace import InMemoryTraceRecorder, TraceFamily
 
 
 @pytest.fixture
@@ -165,7 +165,7 @@ def test_credential_value_never_reaches_resolved_config_or_result_artifact(
         models=[model],
     )
     provider = OpenAICompatibleProvider(model, FakeTransport(success_body()))
-    trace_recorder = InMemoryTraceRecorder(clock=lambda: "2026-09-01T10:00:00+00:00")
+    trace_recorder = InMemoryTraceRecorder(family=TraceFamily.MCQ, clock=lambda: "2026-09-01T10:00:00+00:00")
 
     result = _evaluate(
         "run",

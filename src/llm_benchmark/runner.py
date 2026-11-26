@@ -26,6 +26,7 @@ from .trace import (
     ScenarioStarted,
     TraceError,
     TraceEventType,
+    TraceFamily,
     TracePayload,
     TraceRecorder,
     TraceRecorderFactory,
@@ -220,7 +221,7 @@ def execute_benchmark(
     *,
     dataset_loader: Callable[[DatasetConfig], list[DatasetExample]] = load_examples,
     task_adapter: TaskAdapter = DEFAULT_TASK_ADAPTER,
-    trace_recorder_factory: TraceRecorderFactory = InMemoryTraceRecorder,
+    trace_recorder_factory: TraceRecorderFactory | None = None,
 ) -> PipelineExecution:
     recorder = _create_trace_recorder(trace_recorder_factory)
 
@@ -307,14 +308,21 @@ def execute_benchmark(
     return PipelineExecution(run_dir=run_dir, summary=summary, results=tuple(results))
 
 
-def _create_trace_recorder(factory: TraceRecorderFactory) -> TraceRecorder:
+def _new_mcq_recorder() -> TraceRecorder:
+    return InMemoryTraceRecorder(family=TraceFamily.MCQ)
+
+
+def _create_trace_recorder(factory: TraceRecorderFactory | None) -> TraceRecorder:
+    if factory is None:
+        return _new_mcq_recorder()
     try:
         recorder = factory()
-        if recorder.events():
-            return InMemoryTraceRecorder()
+        # MCQ runs only accept a fresh recorder bound to the MCQ family.
+        if recorder.family is not TraceFamily.MCQ or recorder.events():
+            return _new_mcq_recorder()
         return recorder
     except Exception:
-        return InMemoryTraceRecorder()
+        return _new_mcq_recorder()
 
 
 def _record_trace(

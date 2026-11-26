@@ -126,6 +126,9 @@ def execute_rag_benchmark(
         "started_at": _now(),
         "status": "running",
         "completed_case_count": 0,
+        # Set only on the terminal manifest (completed/failed): a crashed run
+        # must not look like it has a complete trace.
+        "trace_status": None,
     }
     writer = None
     trace: JsonlTraceRecorder | None = None
@@ -176,16 +179,17 @@ def execute_rag_benchmark(
             data=payload,
         )
 
-    def update_trace_status() -> None:
-        # Persistence of the recorded events, not completion of the run.
-        if trace is not None:
-            manifest["trace_status"] = "complete" if trace.complete else "incomplete"
+    def finalize_trace_status() -> None:
+        # Persistence of the recorded events, not completion of the run; called
+        # only when the manifest reaches a terminal status.
+        complete = trace is not None and trace.complete
+        manifest["trace_status"] = "complete" if complete else "incomplete"
 
     def mark_failed(error_code: str) -> None:
         if writer is None:
             return
         manifest.update(status="failed", completed_at=_now(), error_code=error_code)
-        update_trace_status()
+        finalize_trace_status()
         try:
             update_embedding_statistics()
             writer.write_json("manifest.json", manifest)
@@ -197,7 +201,6 @@ def execute_rag_benchmark(
         trace = JsonlTraceRecorder(
             writer.directory / "trace.jsonl", family=TraceFamily.RAG
         )
-        update_trace_status()
         writer.write_json("manifest.json", manifest)
 
         built = build_retriever(
@@ -237,7 +240,7 @@ def execute_rag_benchmark(
         writer.write_json("summary.json", summary)
         update_embedding_statistics()
         manifest.update(status="completed", completed_at=_now())
-        update_trace_status()
+        finalize_trace_status()
         writer.write_json("manifest.json", manifest)
         return RagPipelineExecution(
             run_dir=writer.directory,

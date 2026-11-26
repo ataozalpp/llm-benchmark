@@ -436,6 +436,50 @@ def test_suite_rejects_non_callable_trace_callback():
 # --- Best-effort persistence -------------------------------------------------
 
 
+def _capture_manifests(monkeypatch) -> list[dict]:
+    original = RagArtifactWriter.write_json
+    manifests: list[dict] = []
+
+    def capture(self, name, value):
+        if name == "manifest.json":
+            manifests.append(json.loads(json.dumps(value)))
+        original(self, name, value)
+
+    monkeypatch.setattr(RagArtifactWriter, "write_json", capture)
+    return manifests
+
+
+def test_trace_status_is_null_until_the_terminal_manifest(tmp_path, monkeypatch):
+    manifests = _capture_manifests(monkeypatch)
+
+    run(tmp_path)
+
+    assert len(manifests) >= 2
+    assert all(m["status"] == "running" for m in manifests[:-1])
+    assert all(m["trace_status"] is None for m in manifests[:-1])
+    assert manifests[-1]["status"] == "completed"
+    assert manifests[-1]["trace_status"] == "complete"
+
+
+def test_failed_terminal_manifest_records_incomplete_trace(tmp_path, monkeypatch):
+    manifests = _capture_manifests(monkeypatch)
+
+    def fail_trace(self, event):
+        raise OSError("trace disk full")
+
+    def fail_result(self, value):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(JsonlTraceWriter, "append", fail_trace)
+    monkeypatch.setattr(RagArtifactWriter, "append_result", fail_result)
+    with pytest.raises(RuntimeError):
+        run(tmp_path)
+
+    assert manifests[0]["trace_status"] is None
+    assert manifests[-1]["status"] == "failed"
+    assert manifests[-1]["trace_status"] == "incomplete"
+
+
 def test_trace_write_failure_does_not_break_the_run(tmp_path, monkeypatch):
     original = JsonlTraceWriter.append
     calls = []

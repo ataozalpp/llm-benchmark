@@ -13,8 +13,8 @@ from llm_benchmark.task_adapters import (
 )
 from llm_benchmark.trace import (
     InMemoryTraceRecorder,
+    TraceError,
     TraceEvent,
-    TraceEventData,
     TraceEventType,
 )
 
@@ -113,11 +113,12 @@ class UnsafeTraceRecorder:
             sequence=len(self._events) + 1,
             event_type=TraceEventType.ERROR,
             timestamp="2026-09-01T10:00:00+00:00",
+            elapsed_ms=None,
             run_id="Authorization: Bearer injected-credential",
             sample_id=r"C:\Users\person\private\sample.jsonl",
             model="/home/person/private/model.gguf",
-            data=TraceEventData(
-                provider="api_key=injected-credential",
+            data=TraceError(
+                stage="api_key=injected-credential",
                 error_type="password=injected-credential",
             ),
         )

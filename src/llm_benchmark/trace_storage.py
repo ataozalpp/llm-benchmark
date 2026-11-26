@@ -4,9 +4,18 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from collections.abc import Callable
 from pathlib import Path
 
-from .trace import TraceEvent, serialize_trace_event
+from .trace import (
+    TraceEvent,
+    TraceEventBuilder,
+    TraceEventType,
+    TracePayload,
+    serialize_trace_event,
+    utc_now,
+)
 
 
 class JsonlTraceWriter:
@@ -44,3 +53,60 @@ class JsonlTraceWriter:
             # Do not append further events to that potentially damaged line.
             self._failed = True
             raise
+
+
+class JsonlTraceRecorder:
+    """Record events and append each one to ``trace.jsonl`` immediately.
+
+    Trace persistence is best-effort: an ``OSError`` while creating or
+    appending to the file disables further writes and sets ``complete`` to
+    false, but never fails the run. Invalid payloads are programming errors
+    and still raise.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        clock: Callable[[], str] = utc_now,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._builder = TraceEventBuilder(clock=clock, monotonic=monotonic)
+        self._events: list[TraceEvent] = []
+        self._writer: JsonlTraceWriter | None
+        try:
+            self._writer = JsonlTraceWriter(path)
+        except OSError:
+            self._writer = None
+
+    @property
+    def complete(self) -> bool:
+        """Whether every recorded event was persisted."""
+        return self._writer is not None
+
+    def record(
+        self,
+        event_type: TraceEventType,
+        *,
+        run_id: str,
+        data: TracePayload,
+        sample_id: str | None = None,
+        model: str | None = None,
+    ) -> TraceEvent:
+        event = self._builder.build(
+            event_type,
+            run_id=run_id,
+            data=data,
+            sample_id=sample_id,
+            model=model,
+        )
+        self._events.append(event)
+        if self._writer is not None:
+            try:
+                self._writer.append(event)
+            except OSError:
+                self._writer = None
+        return event
+
+    def events(self) -> tuple[TraceEvent, ...]:
+        return tuple(self._events)

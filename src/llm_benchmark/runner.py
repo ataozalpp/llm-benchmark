@@ -19,8 +19,14 @@ from .storage import append_result, write_json, write_jsonl
 from .task_adapters import DEFAULT_TASK_ADAPTER, TaskAdapter
 from .trace import (
     InMemoryTraceRecorder,
-    TraceEventData,
+    McqEvaluation,
+    McqModelRequest,
+    McqModelResponse,
+    McqScenarioCompleted,
+    ScenarioStarted,
+    TraceError,
     TraceEventType,
+    TracePayload,
     TraceRecorder,
     TraceRecorderFactory,
     serialize_trace_event,
@@ -54,7 +60,7 @@ def _evaluate(
         run_id=run_id,
         sample_id=example.sample_id,
         model=model_config.model_id,
-        data=TraceEventData(
+        data=ScenarioStarted(
             provider=model_config.provider,
             task_type=task_adapter.task_type,
         ),
@@ -69,7 +75,7 @@ def _evaluate(
         run_id=run_id,
         sample_id=example.sample_id,
         model=model_config.model_id,
-        data=TraceEventData(
+        data=McqModelRequest(
             provider=model_config.provider,
             reasoning_mode=model_config.reasoning,
             output_budget_provenance=model_config.output_budget_provenance,
@@ -87,7 +93,7 @@ def _evaluate(
             run_id=run_id,
             sample_id=example.sample_id,
             model=model_config.model_id,
-            data=TraceEventData(
+            data=TraceError(
                 stage="provider_execution",
                 error_type=type(exc).__name__,
             ),
@@ -102,7 +108,7 @@ def _evaluate(
         run_id=run_id,
         sample_id=example.sample_id,
         model=model_config.model_id,
-        data=TraceEventData(
+        data=McqModelResponse(
             request_status=response.request_status,
             input_tokens=response.input_tokens,
             total_output_tokens=response.total_output_tokens,
@@ -124,7 +130,7 @@ def _evaluate(
             run_id=run_id,
             sample_id=example.sample_id,
             model=model_config.model_id,
-            data=TraceEventData(
+            data=TraceError(
                 stage="task_evaluation",
                 error_type=type(exc).__name__,
             ),
@@ -137,9 +143,7 @@ def _evaluate(
         run_id=run_id,
         sample_id=example.sample_id,
         model=model_config.model_id,
-        data=TraceEventData(
-            request_status=response.request_status,
-            parse_status=outcome.parse_status,
+        data=McqEvaluation(
             evaluation_status=outcome.evaluation_status,
             is_correct=outcome.is_correct,
         ),
@@ -201,7 +205,7 @@ def _evaluate(
         run_id=run_id,
         sample_id=example.sample_id,
         model=model_config.model_id,
-        data=TraceEventData(
+        data=McqScenarioCompleted(
             request_status=result.request_status,
             parse_status=result.parse_status,
             evaluation_status=result.evaluation_status,
@@ -318,9 +322,9 @@ def _record_trace(
     event_type: TraceEventType,
     *,
     run_id: str,
+    data: TracePayload,
     sample_id: str | None = None,
     model: str | None = None,
-    data: TraceEventData | None = None,
 ) -> None:
     try:
         recorder.record(

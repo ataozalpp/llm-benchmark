@@ -1,6 +1,7 @@
 """Tool-run trace.jsonl on the shared schema: order, latency reuse, safety."""
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -245,7 +246,7 @@ def test_loop_measures_provider_and_tool_spans_once():
         request=build_tool_scenario_request(scenario=case, registry=registry),
         policy=case.policy,
         executor=TimedExecutor(),
-        clock=lambda: now[0],
+        latency_clock=lambda: now[0],
         observer=lambda kind, data: observed.append((kind, data)),
     )
 
@@ -257,6 +258,69 @@ def test_loop_measures_provider_and_tool_spans_once():
         2000.0,
     ]
     assert [d["loop_latency_ms"] for k, d in observed if k == "tool_result"] == [3000.0]
+
+
+def test_wall_budget_clock_and_latency_clock_are_independent():
+    wall = [0.0]
+    latency = [0.0]
+    registry = create_example_tool_registry()
+    case = create_example_tool_scenarios()[0]
+
+    class Provider(DemoToolProvider):
+        def generate_tool_conversation(self, request):
+            wall[0] += 0.5  # stays within the 1 s budget on the wall clock
+            latency[0] += 0.004
+            return super().generate_tool_conversation(request)
+
+    result = run_tool_loop(
+        provider=Provider(),
+        request=build_tool_scenario_request(scenario=case, registry=registry),
+        policy=replace(case.policy, max_wall_time_seconds=1.0),
+        clock=lambda: wall[0],
+        latency_clock=lambda: latency[0],
+    )
+
+    # Budget follows the wall clock (2 x 0.5 s reaches 1 s before turn 3 is needed),
+    # latencies follow only the latency clock.
+    assert result.provider_loop_latencies_ms == pytest.approx((4.0, 4.0))
+    assert result.tool_loop_latencies_ms == (0.0,)
+
+
+def test_default_clocks_are_monotonic_for_budget_and_perf_counter_for_latency(
+    monkeypatch,
+):
+    import llm_benchmark.tool_use.loop as loop_module
+
+    calls = {"monotonic": 0, "perf_counter": 0}
+
+    def counted(name):
+        def clock():
+            calls[name] += 1
+            return float(calls[name])
+
+        return clock
+
+    monkeypatch.setattr(
+        loop_module,
+        "time",
+        SimpleNamespace(
+            monotonic=counted("monotonic"), perf_counter=counted("perf_counter")
+        ),
+    )
+    registry = create_example_tool_registry()
+    case = create_example_tool_scenarios()[0]
+
+    result = run_tool_loop(
+        provider=DemoToolProvider(),
+        request=build_tool_scenario_request(scenario=case, registry=registry),
+        policy=case.policy,
+    )
+
+    # Two provider turns and one tool call, each read at start and end.
+    assert calls["perf_counter"] == 6
+    assert calls["monotonic"] >= 1
+    assert result.provider_loop_latencies_ms == (1000.0, 1000.0)
+    assert result.tool_loop_latencies_ms == (1000.0,)
 
 
 @pytest.mark.parametrize(
@@ -274,6 +338,17 @@ def test_loop_result_rejects_misaligned_or_invalid_latencies(provider, tool):
             provider_loop_latencies_ms=provider,
             tool_loop_latencies_ms=tool,
         )
+
+
+def test_loop_result_equality_ignores_measured_latencies():
+    conversation = ToolConversation((UserMessage("Synthetic"),))
+    first = ToolLoopResult(
+        ToolLoopStopReason.PROVIDER_TURN_LIMIT, conversation, (), (),
+        provider_loop_latencies_ms=(), tool_loop_latencies_ms=(),
+    )
+    second = ToolLoopResult(ToolLoopStopReason.PROVIDER_TURN_LIMIT, conversation, (), ())
+
+    assert first == second
 
 
 def test_loop_result_without_measurements_writes_null_latencies():

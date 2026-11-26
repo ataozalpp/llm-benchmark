@@ -97,10 +97,13 @@ class ToolLoopResult:
     final_text: str | None = field(default=None, repr=False)
     # Loop-measured durations aligned with provider_results / tool_results;
     # None means not measured. The loop is the single measurement point.
+    # Timing is excluded from equality: two runs with the same outcome are equal.
     provider_loop_latencies_ms: tuple[float, ...] | None = field(
-        default=None, repr=False
+        default=None, repr=False, compare=False
     )
-    tool_loop_latencies_ms: tuple[float, ...] | None = field(default=None, repr=False)
+    tool_loop_latencies_ms: tuple[float, ...] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if type(self.stop_reason) is not ToolLoopStopReason:
@@ -168,6 +171,7 @@ def run_tool_loop(
     executor: ToolExecutor | None = None,
     observer: ToolLoopObserver | None = None,
     clock: Callable[[], float] | None = None,
+    latency_clock: Callable[[], float] | None = None,
 ) -> ToolLoopResult:
     """Execute a bounded conversation using a trusted tool executor.
 
@@ -177,13 +181,19 @@ def run_tool_loop(
     are trusted, receive metadata only, and their exceptions propagate. Scenario
     start/completion events belong to the suite.
 
-    ``clock`` is the single measurement point for ``loop_latency_ms``: a model
-    turn spans the provider call (request plus response normalization) and a
-    tool call spans executor validation plus execution. It defaults to
-    ``time.monotonic``, resolved at call time.
+    Two clocks are injectable and resolved at call time. ``clock`` (default
+    ``time.monotonic``) enforces ``max_wall_time_seconds``. ``latency_clock``
+    (default ``time.perf_counter``) is the single measurement point for
+    ``loop_latency_ms``; on Windows ``time.monotonic`` ticks at ~15.6 ms, which
+    would quantize short local tool latencies. A model turn spans the provider
+    call, including provider-side response normalization; a tool call spans the
+    executor call, including its argument validation. Both end before the loop
+    checks the returned result.
     """
     if clock is None:
         clock = time.monotonic
+    if latency_clock is None:
+        latency_clock = time.perf_counter
     if type(request) is not ToolConversationRequest:
         raise TypeError("Expected a ToolConversationRequest.")
 
@@ -257,7 +267,7 @@ def run_tool_loop(
         )
 
         emit("model_request", turn=len(provider_results) + 1)
-        provider_started = clock()
+        provider_started = latency_clock()
         timed_generate = getattr(
             provider, "generate_tool_conversation_with_timeout", None
         )
@@ -268,7 +278,7 @@ def run_tool_loop(
             provider_result = timed_generate(current_request, timeout_seconds=remaining)
         else:
             provider_result = provider.generate_tool_conversation(current_request)
-        provider_latency_ms = max(0.0, (clock() - provider_started) * 1000)
+        provider_latency_ms = max(0.0, (latency_clock() - provider_started) * 1000)
 
         if type(provider_result) is not ToolProviderResult:
             raise TypeError("Provider returned an invalid result.")
@@ -336,7 +346,7 @@ def run_tool_loop(
             if expired():
                 return finish(ToolLoopStopReason.WALL_TIME_LIMIT)
             emit("tool_call", call_id=call.call_id, tool_name=call.tool_name)
-            tool_started = clock()
+            tool_started = latency_clock()
             timed_execute = getattr(active_executor, "execute_with_timeout", None)
 
             try:
@@ -349,7 +359,7 @@ def run_tool_loop(
                     tool_result = timed_execute(call, timeout_seconds=remaining)
                 else:
                     tool_result = active_executor.execute(call)
-                tool_latency_ms = max(0.0, (clock() - tool_started) * 1000)
+                tool_latency_ms = max(0.0, (latency_clock() - tool_started) * 1000)
 
             except ToolExecutionTimeout:
                 if expired():

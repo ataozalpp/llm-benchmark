@@ -165,9 +165,13 @@ def test_tool_golden_trace(
             monotonic=fixed_monotonic(),
         ),
     )
+    # Budget checks use monotonic; loop_latency_ms uses perf_counter.
     monkeypatch.setattr(
         "llm_benchmark.tool_use.loop.time",
-        SimpleNamespace(monotonic=fixed_monotonic(step_seconds=0.125)),
+        SimpleNamespace(
+            monotonic=fixed_monotonic(),
+            perf_counter=fixed_monotonic(step_seconds=0.125),
+        ),
     )
     # The v2 trajectory suite covers tool, no-tool and two-step cases.
     config = load_tool_run_config(

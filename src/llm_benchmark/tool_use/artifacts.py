@@ -1,8 +1,9 @@
 """Incremental tool artifacts with atomic metadata replacement.
 
-Each JSONL event is flushed and fsynced. A killed process may leave an incomplete
+Each JSONL row is flushed and fsynced. A killed process may leave an incomplete
 last line; readers must ignore that line. Filesystem and DB are not transactional.
 Raw prompts, arguments, results, credentials and exception messages are omitted.
+``trace.jsonl`` is written separately by the shared ``JsonlTraceRecorder``.
 """
 
 import hashlib
@@ -29,8 +30,7 @@ class ToolArtifactWriter:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
         directory.mkdir(parents=True, exist_ok=False)
-        for name in ("results.jsonl", "trace.jsonl"):
-            (directory / name).touch(exist_ok=False)
+        (directory / "results.jsonl").touch(exist_ok=False)
 
     def write_json(self, name: str, value: object) -> None:
         if name not in {"manifest.json", "summary.json"}:
@@ -44,7 +44,7 @@ class ToolArtifactWriter:
         temporary.replace(target)
 
     def append(self, name: str, value: object) -> None:
-        if name not in {"results.jsonl", "trace.jsonl"}:
+        if name != "results.jsonl":
             raise ValueError("Unknown append artifact.")
         line = canonical_json(value) + "\n"
         with (self.directory / name).open(

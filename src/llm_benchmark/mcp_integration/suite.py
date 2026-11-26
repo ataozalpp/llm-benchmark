@@ -14,7 +14,7 @@ from llm_benchmark.tool_use.external.suite import run_external_tool_suite
 from llm_benchmark.tool_use.loop import ConversationProvider, ToolLoopResult
 from llm_benchmark.tool_use.requests import ToolConversationRequest
 from llm_benchmark.tool_use.scenarios import ToolScenario
-from llm_benchmark.tool_use.suite import ToolSuiteResult
+from llm_benchmark.tool_use.suite import ToolSuiteResult, ToolTraceObserver
 
 
 async def run_calculator_mcp_suite(
@@ -26,7 +26,7 @@ async def run_calculator_mcp_suite(
     on_case_completed: (
         Callable[[ToolScenario, ToolLoopResult, ToolEvaluationResult], None] | None
     ) = None,
-    observer: Callable[[str, str, dict[str, object]], None] | None = None,
+    observer: ToolTraceObserver | None = None,
 ) -> ToolSuiteResult:
     async with prepare_calculator_runtime(
         server_python=server_python,

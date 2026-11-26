@@ -276,3 +276,14 @@ def test_mcp_tool_run_writes_artifacts(
     assert summary["completion"]["rate"] == 1.0
     assert len(results) == 2
     assert [event["sequence"] for event in trace] == list(range(1, len(trace) + 1))
+    assert manifest["artifact_schema_version"] == 3
+    assert manifest["trace_status"] == "complete"
+    assert all(event["schema_version"] == 2 for event in trace)
+    assert {event["sample_id"] for event in trace} == set(manifest["scenario_ids"])
+    tool_results = [e for e in trace if e["event_type"] == "tool_result"]
+    assert tool_results and all(e["data"]["tool_name"] == "calculator" for e in tool_results)
+    outcomes = [o for row in results for o in row["tool_outcomes"]]
+    assert [e["data"]["loop_latency_ms"] for e in tool_results] == [
+        o["loop_latency_ms"] for o in outcomes
+    ]
+    assert [e["event_type"] for e in trace][-1] == "scenario_completed"

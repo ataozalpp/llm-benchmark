@@ -56,8 +56,9 @@ def test_demo_artifacts_and_fingerprints(tmp_path):
     }
     events = read_lines(first / "trace.jsonl")
     assert [row["sequence"] for row in events] == list(range(1, len(events) + 1))
+    assert all(row["schema_version"] == 2 for row in events)
     assert [
-        row["event_type"] for row in events if row["case_id"] == "calculator-multiply"
+        row["event_type"] for row in events if row["sample_id"] == "calculator-multiply"
     ] == [
         "scenario_started",
         "model_request",
@@ -66,6 +67,8 @@ def test_demo_artifacts_and_fingerprints(tmp_path):
         "tool_result",
         "model_request",
         "model_response",
+        "final_answer",
+        "task_evaluation",
         "scenario_completed",
     ]
     assert all(
@@ -98,7 +101,11 @@ def test_provider_failure_preserves_partial_results_without_secret(
     assert len(read_lines(directory / "results.jsonl")) == 1
     assert read_lines(directory / "trace.jsonl")[-1]["event_type"] == "model_request"
     assert not (directory / "summary.json").exists()
-    assert "private-value" not in "".join(p.read_text() for p in directory.iterdir())
+    artifacts = "".join(p.read_text(encoding="utf-8") for p in directory.iterdir())
+    assert "private-value" not in artifacts
+    assert "C:\\private" not in artifacts
+    trace_text = (directory / "trace.jsonl").read_text(encoding="utf-8")
+    assert "private-value" not in trace_text and "C:\\private" not in trace_text
 
 
 def test_deadline_stops_after_slow_provider_before_tool_execution():
@@ -122,7 +129,8 @@ def test_deadline_stops_after_slow_provider_before_tool_execution():
     assert result.stop_reason is ToolLoopStopReason.WALL_TIME_LIMIT
     assert not result.tool_results
     assert "tool_call" not in events
-    assert events[-1] == "scenario_completed"
+    # Scenario start/completion belong to the suite, not the loop.
+    assert events == ["model_request", "model_response"]
 
 
 @pytest.mark.parametrize("value", [0, -1, True, "1", float("inf"), float("nan")])
@@ -374,7 +382,8 @@ def test_manifest_records_trajectory_evaluator_identity(tmp_path):
 
     assert TOOL_EVALUATOR_VERSION == "tool-trajectory-v1"
     assert manifest["evaluator_version"] == TOOL_EVALUATOR_VERSION
-    assert manifest["artifact_schema_version"] == TOOL_ARTIFACT_SCHEMA_VERSION == 2
+    assert manifest["artifact_schema_version"] == TOOL_ARTIFACT_SCHEMA_VERSION == 3
+    assert TOOL_RESULT_ROW_SCHEMA_VERSION == 3
     rows = read_lines(directory / "results.jsonl")
     assert {row["schema_version"] for row in rows} == {TOOL_RESULT_ROW_SCHEMA_VERSION}
     assert {row["case_id"]: row["tool_necessity"] for row in rows} == {

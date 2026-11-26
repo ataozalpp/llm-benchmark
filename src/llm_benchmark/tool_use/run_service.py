@@ -22,12 +22,15 @@ from llm_benchmark.tool_use.identity import (
 from llm_benchmark.tool_use.loop import ConversationProvider, ToolLoopResult
 from llm_benchmark.tool_use.run_config import ToolRunConfig
 from llm_benchmark.tool_use.scenarios import ToolScenario, create_example_tool_scenarios
-from llm_benchmark.tool_use.suite import ToolSuiteResult, run_tool_suite
+from llm_benchmark.tool_use.suite import (
+    ToolSuiteResult,
+    ToolTraceObserver,
+    run_tool_suite,
+)
+from llm_benchmark.trace import TraceEventType, TraceFamily, TracePayload
+from llm_benchmark.trace_storage import JsonlTraceRecorder
 
-type ToolRunObserver = Callable[
-    [str, str, dict[str, object]],
-    None,
-]
+type ToolRunObserver = ToolTraceObserver
 
 type ToolRunCaseCallback = Callable[
     [ToolScenario, ToolLoopResult, ToolEvaluationResult],
@@ -53,11 +56,18 @@ type ToolSuiteRunner = Callable[
 class _ToolRunCompletion:
     writer: ToolArtifactWriter
     manifest: dict[str, object]
+    trace: JsonlTraceRecorder
+
+    def _trace_status(self) -> str:
+        # Persistence of the recorded events; meaningful only on the terminal
+        # manifest, so a crashed run never looks like it has a complete trace.
+        return "complete" if self.trace.complete else "incomplete"
 
     def complete(self) -> None:
         self.manifest.update(
             status="completed",
             completed_at=datetime.now(timezone.utc).isoformat(),
+            trace_status=self._trace_status(),
         )
         self.writer.write_json("manifest.json", self.manifest)
 
@@ -66,6 +76,7 @@ class _ToolRunCompletion:
             status="failed",
             error_code="tool_run_failed",
             completed_at=datetime.now(timezone.utc).isoformat(),
+            trace_status=self._trace_status(),
         )
         self.writer.write_json("manifest.json", self.manifest)
 
@@ -197,17 +208,20 @@ def _run_tool_benchmark_with_artifacts(
         "status": "running",
         "started_at": datetime.now(timezone.utc).isoformat(),
         "loop_policies": [asdict(case.policy) for case in scenarios],
+        # Set only when the run reaches a terminal status.
+        "trace_status": None,
     }
     # Config is hashed, not persisted: URLs may carry credentials or local paths.
     if runtime_metadata is not None:
         manifest["runtime_metadata"] = runtime_metadata
 
-    completion = _ToolRunCompletion(writer=writer, manifest=manifest)
+    trace = JsonlTraceRecorder(writer.directory / "trace.jsonl", family=TraceFamily.TOOL)
+    trace_model = config.model.model_id if config.model is not None else None
+    completion = _ToolRunCompletion(writer=writer, manifest=manifest, trace=trace)
     writer.write_json("manifest.json", manifest)
     if on_run_created is not None:
         on_run_created(completion)
     started = time.monotonic()
-    sequence = 0
     completed_cases = 0
     provider_turns = 0
     token_measurements: dict[str, list[int]] = {
@@ -216,20 +230,13 @@ def _run_tool_benchmark_with_artifacts(
         "total_tokens": [],
     }
 
-    def observe(case_id: str, kind: str, data: dict[str, object]) -> None:
-        nonlocal sequence
-        sequence += 1
-        writer.append(
-            "trace.jsonl",
-            {
-                "schema_version": 1,
-                "sequence": sequence,
-                "run_id": run_id,
-                "case_id": case_id,
-                "event_type": kind,
-                "elapsed_ms": (time.monotonic() - started) * 1000,
-                "data": data,
-            },
+    def observe(case_id: str, event_type: TraceEventType, payload: TracePayload) -> None:
+        trace.record(
+            event_type,
+            run_id=run_id,
+            sample_id=case_id,
+            model=trace_model,
+            data=payload,
         )
 
     def save_case(
@@ -240,6 +247,10 @@ def _run_tool_benchmark_with_artifacts(
             asdict(result.telemetry) if result.telemetry else None
             for result in loop.provider_results
         ]
+        provider_latencies = _aligned(
+            loop.provider_loop_latencies_ms, len(loop.provider_results)
+        )
+        tool_latencies = _aligned(loop.tool_loop_latencies_ms, len(loop.tool_results))
         writer.append(
             "results.jsonl",
             {
@@ -258,8 +269,11 @@ def _run_tool_benchmark_with_artifacts(
                             if item.normalization_error_code
                             else None
                         ),
+                        "loop_latency_ms": latency,
                     }
-                    for item in loop.provider_results
+                    for item, latency in zip(
+                        loop.provider_results, provider_latencies, strict=True
+                    )
                 ],
                 "tool_outcomes": [
                     {
@@ -269,8 +283,11 @@ def _run_tool_benchmark_with_artifacts(
                         "error_code": item.error_code.value
                         if item.error_code
                         else None,
+                        "loop_latency_ms": latency,
                     }
-                    for item in loop.tool_results
+                    for item, latency in zip(
+                        loop.tool_results, tool_latencies, strict=True
+                    )
                 ],
             },
         )
@@ -348,6 +365,13 @@ def _run_tool_benchmark_with_artifacts(
             f"Tool run failed; inspect artifacts for run {run_id}."
         ) from None
     return writer.directory, summary
+
+
+def _aligned(
+    latencies: tuple[float, ...] | None, count: int
+) -> tuple[float | None, ...]:
+    """Loop-measured latencies per result, or nulls when not measured."""
+    return latencies if latencies is not None else (None,) * count
 
 
 async def _run_mcp_tool_benchmark(

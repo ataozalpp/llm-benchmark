@@ -66,6 +66,28 @@ class ConversationProvider(Protocol):
     ) -> ToolProviderResult: ...
 
 
+# (event kind, metadata) pairs. The loop stays independent of the trace module;
+# the suite converts these into typed trace payloads.
+type ToolLoopObserver = Callable[[str, dict[str, object]], None]
+
+
+def _validate_latencies(
+    values: tuple[float, ...] | None, expected_count: int, label: str
+) -> None:
+    if values is None:
+        return
+    if type(values) is not tuple or len(values) != expected_count:
+        raise ValueError(f"{label} latencies must align with their results.")
+    for value in values:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise ValueError(f"{label} latencies must be finite and nonnegative.")
+
+
 @dataclass(frozen=True)
 class ToolLoopResult:
     stop_reason: ToolLoopStopReason
@@ -73,6 +95,12 @@ class ToolLoopResult:
     provider_results: tuple[ToolProviderResult, ...] = field(repr=False)
     tool_results: tuple[ToolResult, ...] = field(repr=False)
     final_text: str | None = field(default=None, repr=False)
+    # Loop-measured durations aligned with provider_results / tool_results;
+    # None means not measured. The loop is the single measurement point.
+    provider_loop_latencies_ms: tuple[float, ...] | None = field(
+        default=None, repr=False
+    )
+    tool_loop_latencies_ms: tuple[float, ...] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if type(self.stop_reason) is not ToolLoopStopReason:
@@ -94,6 +122,11 @@ class ToolLoopResult:
 
         if any(type(result) is not ToolResult for result in self.tool_results):
             raise TypeError("Invalid tool result.")
+
+        _validate_latencies(
+            self.provider_loop_latencies_ms, len(self.provider_results), "Provider"
+        )
+        _validate_latencies(self.tool_loop_latencies_ms, len(self.tool_results), "Tool")
 
         if self.stop_reason is ToolLoopStopReason.FINAL_RESPONSE:
             self._validate_final_response()
@@ -133,16 +166,24 @@ def run_tool_loop(
     request: ToolConversationRequest,
     policy: ToolLoopPolicy,
     executor: ToolExecutor | None = None,
-    observer: Callable[[str, dict[str, object]], None] | None = None,
-    clock: Callable[[], float] = time.monotonic,
+    observer: ToolLoopObserver | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> ToolLoopResult:
     """Execute a bounded conversation using a trusted tool executor.
 
     When no executor is supplied, use the existing local ToolRuntime.
     Selected-tool authorization and call budgets remain loop-owned.
     Wall time is checked between blocking calls, not hard cancellation. Observers
-    are trusted, receive metadata only, and their exceptions propagate.
+    are trusted, receive metadata only, and their exceptions propagate. Scenario
+    start/completion events belong to the suite.
+
+    ``clock`` is the single measurement point for ``loop_latency_ms``: a model
+    turn spans the provider call (request plus response normalization) and a
+    tool call spans executor validation plus execution. It defaults to
+    ``time.monotonic``, resolved at call time.
     """
+    if clock is None:
+        clock = time.monotonic
     if type(request) is not ToolConversationRequest:
         raise TypeError("Expected a ToolConversationRequest.")
 
@@ -177,6 +218,8 @@ def run_tool_loop(
     conversation = request.conversation
     provider_results: list[ToolProviderResult] = []
     tool_results: list[ToolResult] = []
+    provider_latencies: list[float] = []
+    tool_latencies: list[float] = []
     started = clock()
 
     def emit(kind: str, **data: object) -> None:
@@ -194,16 +237,16 @@ def run_tool_loop(
         *,
         final_text: str | None = None,
     ) -> ToolLoopResult:
-        emit("scenario_completed", stop_reason=reason.value)
         return ToolLoopResult(
             stop_reason=reason,
             conversation=conversation,
             provider_results=tuple(provider_results),
             tool_results=tuple(tool_results),
             final_text=final_text,
+            provider_loop_latencies_ms=tuple(provider_latencies),
+            tool_loop_latencies_ms=tuple(tool_latencies),
         )
 
-    emit("scenario_started")
     while len(provider_results) < policy.max_provider_turns:
         if expired():
             return finish(ToolLoopStopReason.WALL_TIME_LIMIT)
@@ -225,23 +268,25 @@ def run_tool_loop(
             provider_result = timed_generate(current_request, timeout_seconds=remaining)
         else:
             provider_result = provider.generate_tool_conversation(current_request)
+        provider_latency_ms = max(0.0, (clock() - provider_started) * 1000)
 
         if type(provider_result) is not ToolProviderResult:
             raise TypeError("Provider returned an invalid result.")
 
         provider_results.append(provider_result)
+        provider_latencies.append(provider_latency_ms)
         emit(
             "model_response",
-            status=provider_result.status.value,
-            latency_ms=max(0.0, (clock() - provider_started) * 1000),
-            error_code=(
+            request_status=provider_result.status.value,
+            error_type=(
                 provider_result.error_code.value if provider_result.error_code else None
             ),
-            normalization_error_code=(
+            normalization_error_type=(
                 provider_result.normalization_error_code.value
                 if provider_result.normalization_error_code
                 else None
             ),
+            loop_latency_ms=provider_latency_ms,
         )
         if expired():
             return finish(ToolLoopStopReason.WALL_TIME_LIMIT)
@@ -304,6 +349,7 @@ def run_tool_loop(
                     tool_result = timed_execute(call, timeout_seconds=remaining)
                 else:
                     tool_result = active_executor.execute(call)
+                tool_latency_ms = max(0.0, (clock() - tool_started) * 1000)
 
             except ToolExecutionTimeout:
                 if expired():
@@ -320,17 +366,18 @@ def run_tool_loop(
                 raise ValueError("Executor result does not match the requested call.")
 
             tool_results.append(tool_result)
+            tool_latencies.append(tool_latency_ms)
 
             conversation = conversation.append(ToolResultMessage(tool_result))
             emit(
                 "tool_result",
                 call_id=call.call_id,
                 tool_name=call.tool_name,
-                status=tool_result.status.value,
-                error_code=tool_result.error_code.value
+                tool_status=tool_result.status.value,
+                error_type=tool_result.error_code.value
                 if tool_result.error_code
                 else None,
-                latency_ms=max(0.0, (clock() - tool_started) * 1000),
+                loop_latency_ms=tool_latency_ms,
             )
             if expired():
                 return finish(ToolLoopStopReason.WALL_TIME_LIMIT)

@@ -30,6 +30,8 @@ from llm_benchmark.config import load_config
 from llm_benchmark.rag import run_service as rag_run_service
 from llm_benchmark.rag.run_config import load_rag_run_config
 from llm_benchmark.runner import execute_benchmark
+from llm_benchmark.tool_use.run_config import load_tool_run_config
+from llm_benchmark.tool_use.run_service import run_tool_benchmark
 from llm_benchmark.trace import InMemoryTraceRecorder, TraceFamily
 from llm_benchmark.trace_storage import JsonlTraceRecorder
 
@@ -143,3 +145,38 @@ def test_rag_golden_trace(
 
     actual = (run_dir / "trace.jsonl").read_text(encoding="utf-8")
     assert_matches_golden(request, actual, "rag_golden.jsonl")
+
+
+def test_tool_golden_trace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    # Fixed run ID, injected trace clocks and a fixed loop latency clock.
+    monkeypatch.setattr(
+        "llm_benchmark.tool_use.run_service.uuid4",
+        lambda: SimpleNamespace(hex="0" * 32),
+    )
+    monkeypatch.setattr(
+        "llm_benchmark.tool_use.run_service.JsonlTraceRecorder",
+        partial(
+            JsonlTraceRecorder,
+            clock=lambda: FIXED_TIMESTAMP,
+            monotonic=fixed_monotonic(),
+        ),
+    )
+    monkeypatch.setattr(
+        "llm_benchmark.tool_use.loop.time",
+        SimpleNamespace(monotonic=fixed_monotonic(step_seconds=0.125)),
+    )
+    # The v2 trajectory suite covers tool, no-tool and two-step cases.
+    config = load_tool_run_config(
+        Path(__file__).resolve().parents[1]
+        / "configs"
+        / "tool_trajectory_mock_smoke.yaml"
+    ).model_copy(update={"output_dir": tmp_path})
+
+    directory, _ = run_tool_benchmark(config)
+
+    actual = (directory / "trace.jsonl").read_text(encoding="utf-8")
+    assert_matches_golden(request, actual, "tool_golden.jsonl")

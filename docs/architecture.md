@@ -26,7 +26,8 @@ The implementation currently provides two execution paths:
 | Dataset ingestion | `src/llm_benchmark/dataset_ingestion.py` | Coordinate storage, adapter validation, compact registration metadata, and failure compensation |
 | Prompt layer | `src/llm_benchmark/prompting.py` | Versioned multiple-choice prompt and template hash |
 | Task adapter | `src/llm_benchmark/task_adapters.py` | Own task-specific prompt construction and normalized-response evaluation; currently implements multiple choice only |
-| Execution trace | `src/llm_benchmark/trace.py` | Immutable typed lifecycle events, fresh per-execution recorders, safe identifier handling, and deterministic event ordering |
+| Execution trace | `src/llm_benchmark/trace.py` | Shared trace schema v2: envelope, event-specific payloads bound to evaluation families, recorders with per-scenario elapsed time, and the field-driven sanitizing serializer |
+| Trace storage | `src/llm_benchmark/trace_storage.py` | `JsonlTraceWriter` and the streaming, best-effort `JsonlTraceRecorder` used by RAG and tool runs |
 | Tool runtime | `src/llm_benchmark/tool_use/runtime.py` | Standalone registration, strict argument validation, synchronous handler execution, and normalized immutable results; not wired into the benchmark pipeline |
 | Tool-call normalization | `src/llm_benchmark/tool_use/calling.py` | Validate supplied response data into immutable text, ordered ToolCall snapshots, and finish reason; no HTTP or tool execution |
 | Tool requests | `src/llm_benchmark/tool_use/requests.py` | Map explicitly selected registrations and initial or conversation messages into independent request payloads |
@@ -136,53 +137,274 @@ persistence continue to use the same contracts.
 
 ## Execution trace boundary
 
-The framework-independent `TraceRecorder` boundary records diagnostic
-lifecycle data without changing task or provider contracts. Each benchmark
-execution obtains a fresh recorder, and immutable `TraceEvent` values contain
-immutable, typed `TraceEventData`. Sequence numbers start at one and increase
-deterministically within that execution.
+MCQ, RAG, and tool runs write `trace.jsonl` in one shared schema defined in
+`src/llm_benchmark/trace.py` and persisted through
+`src/llm_benchmark/trace_storage.py`. The trace is diagnostic lifecycle data:
+`results.jsonl` stays the authoritative per-case result and `summary.json` the
+aggregate. Traces are artifact-only; there is no trace table and no trace API
+yet (roadmap 2.5 plans `GET /runs/{id}/trace` reading the artifact).
 
-For each model/sample scenario, the normal event order is:
+### Versioning and legacy traces
 
-```text
-scenario_started
--> model_request
--> model_response
--> task_evaluation
--> scenario_completed
-```
+Every row carries `schema_version: 2` (`TRACE_SCHEMA_VERSION`). The trace is
+versioned independently: its version is not part of any artifact schema
+version, and it does not enter config, manifest, prompt, or generation hashes
+or any run fingerprint. A trace contract change bumps only
+`TRACE_SCHEMA_VERSION`.
 
-An `error` event is recorded in memory when a provider or task-adapter
-exception is observable. A normalized request failure is not an orchestration
-exception: it continues through task evaluation and remains a benchmark
-outcome.
+A row without `schema_version`, or with `schema_version: 1`, is a legacy trace.
+Version 1 covers both the earlier MCQ rows (no version field) and the earlier
+tool rows (`schema_version: 1`, `case_id`, run-relative `elapsed_ms`). Readers
+must report legacy traces as an unsupported version and must not interpret
+them as version 2.
 
-Successful pipelines write buffered events to `trace.jsonl` using UTF-8 and
-temporary-file replacement. Event recording and trace persistence are
-best-effort: their failure cannot change a benchmark outcome or mask the
-original provider/task-adapter exception. `results.jsonl` remains the
-authoritative per-sample result and `summary.json` remains the aggregate
-result; `trace.jsonl` is diagnostic lifecycle data.
+### Envelope
 
-The trace contract has no arbitrary payload or metadata mapping. A centralized
-serializer validates the built-in event/data types, emits an exact field
-allowlist, bounds every persisted string to 256 characters, and does not trust
-an injected event's serialization method. Prompt text, raw responses, raw
-reasoning, credential/header fields, and provider error messages are not part
-of that allowlist. Absolute Windows/POSIX path-like strings are replaced with
-`[REDACTED_PATH]`; recognizable Authorization, Bearer, API-key, token,
-password, and secret assignment patterns are replaced with `[REDACTED]`.
-Unlabelled arbitrary values cannot be guaranteed to be identifiable as
-secrets, so callers must still keep sensitive values out of identifiers and
-other trace inputs.
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | Always `2` |
+| `sequence` | Starts at 1 and increases by one per recorded event within a run |
+| `event_type` | One of `scenario_started`, `retrieval_query`, `retrieval_result`, `model_request`, `model_response`, `tool_call`, `tool_result`, `final_answer`, `task_evaluation`, `scenario_completed`, `error` |
+| `timestamp` | UTC ISO-8601 wall-clock time from an injectable clock |
+| `elapsed_ms` | Milliseconds since the most recent `scenario_started` of the same `(sample_id, model)` scenario, on an injectable monotonic clock; `null` outside a started scenario |
+| `run_id` | Run identifier |
+| `sample_id` | MCQ sample ID, RAG query ID, or tool case ID |
+| `model` | Model ID when the run has one; `null` for synthetic/mock providers without a model configuration |
+| `data` | The event payload, with exactly the payload's declared fields |
 
-Trace support does not change resolved configuration, config or manifest
-hashes, prompt hashes, run fingerprints, result/summary schemas, CLI, Run API,
-worker, repositories, or database schemas. Events are currently buffered in
-memory. Unexpected execution failures do not finalize their in-memory error
-events to `trace.jsonl`, and missing trace persistence is not recorded in the
-summary or database. This trace boundary adds no trace API, trace table,
-streaming recorder, tool integration, RAG, MCP, or agent loop.
+The `elapsed_ms` key includes `model` because MCQ runs the same `sample_id`
+once per configured model, so `sample_id` alone does not identify a scenario;
+keying by `(sample_id, model)` keeps each scenario's start separate even if
+scenarios were interleaved.
+
+### Payloads and families
+
+Each event type accepts only the payload classes registered for it in
+`_PAYLOADS_BY_EVENT: dict[TraceEventType, tuple[type, ...]]`, and every payload
+declares the families (`mcq`, `rag`, `tool`) that may record it. A recorder is
+constructed for exactly one `TraceFamily`; a payload of another family, or one
+not allowed for the event type, is rejected as a programming error before a
+sequence number is consumed. The MCQ runner creates an MCQ recorder and
+replaces an injected recorder of another family.
+
+| Event | MCQ | RAG | Tool |
+| --- | --- | --- | --- |
+| `scenario_started` | `ScenarioStarted(provider, task_type)` | same | same |
+| `retrieval_query` | — | `RetrievalQuery(requested_k)` | — |
+| `retrieval_result` | — | `RetrievalResult(retrieved_chunk_count, latency_ms)` | — |
+| `model_request` | `McqModelRequest(provider, reasoning_mode, output_budget_provenance)` | `RagModelRequest(provider, context_chunk_count, context_char_count)` | `ToolModelRequest(turn)` |
+| `model_response` | `McqModelResponse(request_status, token fields, latency_ms, time_to_first_token_ms, tokens_per_second)` | `RagModelResponse(request_status, finish_reason, input_tokens, output_tokens, latency_ms)` | `ToolModelResponse(request_status, error_type, normalization_error_type, loop_latency_ms)` |
+| `tool_call` | — | — | `ToolCall(call_id, tool_name)` |
+| `tool_result` | — | — | `ToolResult(call_id, tool_name, tool_status, error_type, loop_latency_ms)` |
+| `final_answer` | — | `RagFinalAnswer(parse_status, citation_count, abstained)` | `ToolFinalAnswer()` (no fields) |
+| `task_evaluation` | `McqEvaluation(evaluation_status, is_correct)` | `RagEvaluation(evaluation_status, answer_exact_match)` | `ToolEvaluation(tool_necessity, trajectory_error, matched_trajectory_index, tool_sequence_match, arguments_match, final_answer_match)` |
+| `scenario_completed` | `McqScenarioCompleted(request_status, parse_status, evaluation_status)` | `ScenarioCompleted(stop_reason)` | same |
+| `error` | `TraceError(stage, error_type)` | same | same |
+
+Evaluation payloads name what they measure. RAG uses `answer_exact_match`, not
+`is_correct`, and tool evaluation reports separate trajectory signals with no
+composite correctness flag. `trajectory_error` holds a
+`TrajectoryErrorCategory` value or `null`. All payload fields are optional;
+missing measurements are `null`, never invented.
+
+### Event sequences per scenario
+
+MCQ, per `(model, sample)`: `scenario_started → model_request → model_response
+→ task_evaluation → scenario_completed`. A normalized request failure follows
+the same sequence. An observable provider or task-adapter exception records an
+`error` event (`stage` `provider_execution` or `task_evaluation`) and the
+exception propagates. MCQ has no retrieval, tool, or `final_answer` events.
+
+RAG, per query. `scenario_completed.stop_reason` is the case status:
+
+| `stop_reason` | Events after `model_request` | `final_answer` |
+| --- | --- | --- |
+| `completed` | `model_response`, `final_answer` (`parse_status: parsed`), `task_evaluation` (`evaluated`), `scenario_completed` | present |
+| `invalid_response` | `model_response`, `final_answer` (`parse_status` = parse failure code), `task_evaluation` (`not_evaluated`), `scenario_completed` | present |
+| `incomplete_response` | `model_response` (non-`stop` `finish_reason`), `task_evaluation` (`not_evaluated`), `scenario_completed` | **absent**: the response never reached the parser |
+| `provider_failed` | `model_response` (`request_status: failed`), `error` (`stage: generation`, `error_type: provider_failed`), `task_evaluation` (`not_evaluated`), `scenario_completed` | **absent**: no response |
+
+Every RAG sequence starts with `scenario_started → retrieval_query →
+retrieval_result → model_request`.
+
+Tool, per case: `scenario_started`, then for each provider turn
+`model_request → model_response` followed by `tool_call → tool_result` per
+executed call, then `final_answer` (only when `stop_reason` is
+`final_response`), `task_evaluation`, and `scenario_completed`. For every other
+stop reason (`provider_failed`, `invalid_response`, `invalid_conversation`,
+`completion_unconfirmed`, `tool_not_allowed`, `tool_call_limit`,
+`provider_turn_limit`, `wall_time_limit`) `final_answer` is **absent** by
+design, not missing.
+
+In RAG and tool runs, `scenario_completed` is emitted only after the
+authoritative result row was persisted. A run that fails while saving a case
+therefore ends its trace at `task_evaluation`.
+
+### Serialization and redaction
+
+The serializer does not trust an injected event. It checks the exact
+`TraceEvent` type and the payload type allowed for the event type, then walks
+the payload's `dataclasses.fields()`:
+
+- strings are sanitized and bounded to 256 characters;
+- `int` fields accept only `int` (a `bool` is rejected); `bool` fields accept
+  only `bool` (an `int` is rejected);
+- `float` fields accept `int` or `float` but not `bool`, and reject NaN and
+  ±infinity;
+- fields marked as counts (`requested_k`, chunk and character counts,
+  `citation_count`, RAG token counts, `turn`, `matched_trajectory_index`) and
+  `elapsed_ms` must be nonnegative.
+
+MCQ token fields (`input_tokens`, `total_output_tokens`,
+`reasoning_output_tokens`, `final_output_tokens`, `total_tokens`) are
+deliberately not count-checked. The MCQ providers pass reported token values
+through without a sign check, and `ProviderResponse`/`BenchmarkResult` do not
+validate them, so `results.jsonl` can contain a negative reported value (and a
+`total_tokens` summed from one); the derived `final_output_tokens` is guarded
+and is `null` instead. The trace mirrors `results.jsonl` for consistency;
+fixing the source is outside the trace contract (see the data-quality note in
+[Validation](validation.md)).
+
+Absolute Windows/POSIX path-like strings become `[REDACTED_PATH]`, and
+recognizable Authorization, Bearer, API-key, token, password, and secret
+assignments become `[REDACTED]`. Prompt text, raw responses, raw reasoning,
+answer and context text, tool arguments and outputs, credentials, and
+provider error messages are never payload fields. Unlabelled arbitrary values
+cannot always be recognized as secrets, so callers must still keep sensitive
+values out of identifiers. Tests parametrize the path, credential, length, and
+type checks over every string field of every registered payload, so a new
+field cannot bypass them.
+
+RAG payloads are built only from the ranking, the context sizes, and the case
+result. Gold answers, gold evidence IDs, answerability, query text, context
+text, answer text, and chunk ID lists never reach the trace; a sentinel test
+checks the written bytes.
+
+Tool `call_id` values are protected in two layers. The tool runtime already
+restricts call IDs to `^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`, so a model-supplied
+ID carrying a secret, a path, or more than 128 characters is rejected before
+it reaches the trace. The shared serializer additionally sanitizes and bounds
+`call_id` and `tool_name`, which earlier tool traces wrote unsanitized.
+
+### Persistence and `trace_status`
+
+MCQ keeps an `InMemoryTraceRecorder` and writes `trace.jsonl` once, after a
+successful run, by temporary-file replacement; a write failure is swallowed.
+An MCQ trace is therefore either complete or absent, and absence means
+incomplete. For that reason MCQ has no `trace_status` field, and its summary
+and manifest are unchanged.
+
+RAG and tool runs use `JsonlTraceRecorder`, which appends and fsyncs each event
+as it is recorded. It never overwrites an existing `trace.jsonl`. An `OSError`
+while creating or appending disables further writes but never fails the run;
+an invalid payload is a programming error and raises. Their manifests carry
+`trace_status`:
+
+- `null` on every running manifest;
+- `complete` or `incomplete` only when the manifest reaches `completed` or
+  `failed`.
+
+`trace_status` is meaningful only on the terminal manifest. It reports whether
+every recorded event was persisted, not whether the run succeeded: a failed run
+can have a `complete` trace of the events it reached. Keeping it `null` while
+running means a crashed worker never leaves a `running` manifest that claims a
+complete trace during stale-run recovery. `trace_status` is outside the run
+identity.
+
+### Latency: one measurement point
+
+The trace never measures latency itself; it carries the value written to
+`results.jsonl`, and tests assert equality for the same case.
+
+- MCQ `latency_ms` is the provider's `ProviderResponse.latency_ms`.
+- RAG `run_rag_suite` times exactly `retriever.retrieve` and exactly
+  `provider.generate` with `time.perf_counter` (injectable). The values are
+  stored on `RagSuiteCase` and reused by `results.jsonl`
+  (`retrieval_latency_ms`, `generation_latency_ms`), the summary totals, and
+  the trace. A provider failure still records its generation latency.
+- Tool `loop_latency_ms` is measured once in `run_tool_loop` with
+  `latency_clock` (default `time.perf_counter`, injectable) and stored on
+  `ToolLoopResult` aligned with its provider and tool results. `results.jsonl`
+  writes the same values as `provider_outcomes[].loop_latency_ms` and
+  `tool_outcomes[].loop_latency_ms`. Measured latencies are excluded from
+  `ToolLoopResult` equality.
+
+The tool loop uses two separate injectable clocks. `clock` (default
+`time.monotonic`) enforces `max_wall_time_seconds`; `latency_clock` measures
+latency. On Windows with Python 3.12, `time.monotonic` ticks at about 15.6 ms,
+which quantized short local tool latencies to 0 or about 15.6 ms;
+`time.perf_counter` has sub-microsecond resolution.
+
+Exact `loop_latency_ms` boundaries in `tool_use/loop.py`:
+
+- **Model turn.** Starts right after `model_request` is emitted. Covers the
+  lookup of `generate_tool_conversation_with_timeout`, the remaining-budget
+  calculation, and the provider call (`generate_tool_conversation` or its
+  timeout variant). Provider-side response normalization
+  (`normalize_openai_tool_response` in `providers.py`) runs inside that call
+  and is included. Ends as soon as the call returns, before the loop checks
+  the result type, appends to the conversation, or emits `model_response`.
+- **Tool call.** Starts right after `tool_call` is emitted. Covers the lookup
+  of `execute_with_timeout`, the remaining-budget calculation, and the
+  executor call. For the local `ToolRuntime` that includes Pydantic argument
+  validation and the handler; for MCP, the `ValidatingExternalToolExecutor`
+  argument validation and the delegated MCP call. Ends as soon as the call
+  returns, before the result type and call-ID checks and the conversation
+  append. A `ToolExecutionTimeout` records no result and no latency.
+
+`loop_latency_ms` differs from `provider_telemetry.latency_ms`, which is the
+OpenAI-compatible transport duration. Transport latency ends before
+normalization and is `null` for synthetic providers; `provider_telemetry` is
+unchanged. For synthetic or mock providers, `loop_latency_ms` measures local
+Python execution and is not a performance claim. The summary has no
+`loop_latency_ms` aggregate yet.
+
+### Tool trace mapping and the loop boundary
+
+Tool traces moved from their own version 1 format to the shared schema. No
+information was dropped:
+
+| Version 1 tool row | Version 2 |
+| --- | --- |
+| `schema_version: 1` | `schema_version: 2` |
+| `case_id` | `sample_id` |
+| `elapsed_ms` since run start | `elapsed_ms` since the case's `scenario_started` |
+| — | `timestamp`, `model` |
+| `data.turn` | `ToolModelRequest.turn` |
+| `model_response` `status`, `error_code`, `normalization_error_code` | `request_status`, `error_type`, `normalization_error_type` |
+| `model_response`/`tool_result` `latency_ms` (monotonic) | `loop_latency_ms` (perf_counter, equal to `results.jsonl`) |
+| `tool_call`/`tool_result` `call_id`, `tool_name` | unchanged names, now sanitized |
+| `tool_result` `status`, `error_code` | `tool_status`, `error_type` |
+| `scenario_completed` `stop_reason`, emitted before evaluation | unchanged field, emitted after `task_evaluation` |
+| — | `final_answer`, `task_evaluation` |
+
+`tool_use.loop` and `tool_use.evaluation` must not import `llm_benchmark.trace`
+(an existing import-boundary test enforces this). The loop therefore keeps
+emitting `(kind, metadata)` pairs for `model_request`, `model_response`,
+`tool_call`, and `tool_result`. `tool_use/suite.py` converts them into typed
+payloads (an unknown kind or field is an error) and owns `scenario_started`,
+`final_answer`, `task_evaluation`, and `scenario_completed`. The external and
+MCP suites delegate to `run_tool_suite`, so MCP runs produce the same events.
+
+### Golden traces
+
+`tests/test_trace_golden.py` runs one synthetic MCQ, RAG, and tool run with
+injected wall and monotonic clocks and a fixed run ID, and compares each
+`trace.jsonl` byte for byte with `tests/fixtures/traces/{mcq,rag,tool}_golden.jsonl`.
+Regenerate after an intentional trace change with
+`pytest tests/test_trace_golden.py --update-golden`. A golden file is never
+updated without reviewing its diff by hand; an unexpected change in order,
+fields, or values is a contract change, not a fixture refresh.
+
+### Known limitations
+
+- `RagProviderError` carries no code and the RAG case discards the exception,
+  so the `results.jsonl` row has `failure_code: null` and the trace `error`
+  event uses the generic `error_type: provider_failed`.
+- Tool `scenario_started.provider` is `null`; the suite does not receive the
+  provider kind.
+- Unexpected MCQ execution failures do not persist their in-memory trace.
+- Traces are not stored in the database and have no API yet.
 
 ## Tool runtime boundary
 
@@ -503,11 +725,16 @@ history. The result constructor validates types and final-response consistency,
 not every relationship between the recorded history and outcomes.
 
 The loop has no retry/resume, hard handler timeout, sandbox, conversation-byte
-budget, total token budget, or wall-clock deadline. Histories/results remain in
-memory, and excluded repr fields are not a general secret-redaction guarantee.
-No runner, API, worker, trace, artifact, config-hash, or database integration is
-added. Scripted-provider validation does not establish real-model tool-call
-interoperability. Tool-call evaluation is a separate boundary described below.
+budget, or total token budget; its cooperative wall-clock deadline is described
+under [Next architectural increments](#next-architectural-increments).
+Histories/results remain in memory, and excluded repr fields are not a general
+secret-redaction guarantee. The loop records `loop_latency_ms` per provider turn
+and tool call on a dedicated `latency_clock` and emits metadata-only events; it
+does not import the trace module. See
+[Execution trace boundary](#execution-trace-boundary) for the exact measured
+spans and how the suite turns loop events into trace payloads. Scripted-provider
+validation does not establish real-model tool-call interoperability. Tool-call
+evaluation is a separate boundary described below.
 
 ### Tool descriptors
 
@@ -1086,11 +1313,13 @@ Runner artifacts are:
 - `resolved_config.json`
 - `dataset_manifest.json`
 - `environment.json`
-- `trace.jsonl` for successful pipelines when best-effort trace persistence
-  succeeds
+- `trace.jsonl` (trace schema v2) for successful pipelines when best-effort
+  trace persistence succeeds
 
 `results.jsonl` and `summary.json` are authoritative benchmark outputs;
-`trace.jsonl` is non-authoritative diagnostic lifecycle data.
+`trace.jsonl` is non-authoritative diagnostic lifecycle data. RAG and tool runs
+also write a streamed `trace.jsonl` and record `trace_status` on their terminal
+manifest; see [Execution trace boundary](#execution-trace-boundary).
 
 CLI runs write under `outputs/<run_id>/`. Registered Run API executions use
 `outputs/api/<run_id>/` by default and additionally persist run/sample records.
@@ -1186,24 +1415,30 @@ The pre-MCP tool CLI now provides `tool-run --config ...` through the separate
 pure evaluator boundary while writing versioned per-case results and incremental
 metadata-only traces. Atomic manifest/summary replacement and fsynced JSONL
 records retain completed cases after ordinary execution failures; this is not
-process recovery or cross-storage atomicity. Tool artifacts use their own
-schema; existing MCQ trace/config artifacts are unchanged.
+process recovery or cross-storage atomicity. Tool results and manifests use
+their own artifact schema; `trace.jsonl` uses the shared trace schema described
+under [Execution trace boundary](#execution-trace-boundary).
 
 Tool run identity constants live in `tool_use/identity.py`:
 
 | Constant | Value | Previous |
 | --- | --- | --- |
 | `TOOL_EVALUATOR_VERSION` (manifest `evaluator_version`) | `tool-trajectory-v1` | `tool-exact-v1` |
-| `TOOL_ARTIFACT_SCHEMA_VERSION` (manifest `artifact_schema_version`) | `2` | `1` |
-| `TOOL_RESULT_ROW_SCHEMA_VERSION` (`results.jsonl` `schema_version`) | `2` | `1` |
+| `TOOL_ARTIFACT_SCHEMA_VERSION` (manifest `artifact_schema_version`) | `3` | `2` (before that `1`) |
+| `TOOL_RESULT_ROW_SCHEMA_VERSION` (`results.jsonl` `schema_version`) | `3` | `2` (before that `1`) |
 
-The suite snapshot behind `suite_hash` records `tool_necessity` and
-`accepted_trajectories` instead of `expected_calls`, so `suite_hash` changed
-for `example-tools-v1` as well. Runs recorded before and after the bump are not
-comparable (`run_fingerprint` differs). The `config_hash` of existing configs is
-unchanged, and `trace.jsonl` rows keep `schema_version: 1`. `summary.json`
-reports `rate` for every metric and `trajectory_error_counts` as
-`{category: {count, denominator, rate}}`.
+Version 2 changed the suite snapshot behind `suite_hash` (`tool_necessity` and
+`accepted_trajectories` instead of `expected_calls`), so `suite_hash` changed
+for `example-tools-v1` as well. Version 3 adds
+`provider_outcomes[].loop_latency_ms` and `tool_outcomes[].loop_latency_ms` to
+result rows and `trace_status` to the manifest; `provider_telemetry` is
+unchanged. Because `artifact_schema_version` is part of the identity, every
+version bump changes `run_fingerprint`: runs recorded with artifact schema 2
+(including the 2026-11-26 real-model trajectory smoke) are not comparable with
+schema 3 runs. The `config_hash` of existing configs is unchanged. Trace rows
+use trace `schema_version: 2`, which is versioned separately and does not enter
+the identity. `summary.json` reports `rate` for every metric and
+`trajectory_error_counts` as `{category: {count, denominator, rate}}`.
 
 An optional cooperative scenario deadline produces `wall_time_limit` and prevents
 further calls once observed. The OpenAI-compatible provider accepts the remaining

@@ -19,7 +19,7 @@ Releases so far: `v0.2.0` (RAG evaluation through the API and worker).
 |---|---|---|
 | 0 Baseline | Done | Offline suite, PostgreSQL and Docker smoke recorded in [Validation](validation.md) |
 | 1 Task adapter | Done | `task_adapters.py` (`MultipleChoiceTaskAdapter`) |
-| 2 Execution trace | Partial | Shared event types (`retrieval_query`, `retrieval_result`, `tool_call`, `tool_result`, `final_answer`) in `trace.py` and the writer in `trace_storage.py` are on `main`; RAG runs do not write `trace.jsonl` yet and tool runs still use their own trace format |
+| 2 Execution trace | Done (step 2.1) | Shared trace schema v2 in `trace.py` with event-specific, family-bound payloads; MCQ, RAG and tool runs write it; RAG/tool stream through `JsonlTraceRecorder` with terminal `trace_status`; tool `loop_latency_ms` and artifact schema 3; golden traces and field-driven redaction tests ([Validation](validation.md#unified-trace-checkpoint-2026-11-28)). No trace API or DB storage yet (step 2.5) |
 | 3 Tool runtime | Done | `tool_use/runtime.py`, `builtin_tools.py` |
 | 4 Tool-call normalization | Done | `tool_use/calling.py`, `generate_tool_turn()` |
 | 5 Bounded loop | Done | `tool_use/loop.py` |

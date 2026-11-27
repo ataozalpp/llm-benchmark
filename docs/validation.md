@@ -4,7 +4,74 @@ This document summarizes completed software and local operational validation.
 The real-model results are small diagnostic smoke runs, not statistically
 sufficient model benchmarks.
 
+## Unified trace checkpoint (2026-11-28)
+
+`feature/unified-trace-wiring` (roadmap 2.1) moves MCQ, RAG, and tool runs to
+the shared trace schema v2 (event-specific payloads bound to evaluation
+families); RAG runs now write `trace.jsonl`, and tool runs record
+`loop_latency_ms` with tool artifact schema 3. See
+[Execution trace boundary](architecture.md#execution-trace-boundary).
+
+- Full forced-offline regression without the MCP server Python or the
+  PostgreSQL test URL: **3840 passed, 12 skipped**. Seven skips are MCP stdio
+  tests and five need PostgreSQL. Ruff passed. The stage results along the
+  branch were 3728 (schema and MCQ), 3802 (RAG), and 3837 (tool) passed, each
+  with 12 skipped.
+- New or rewritten coverage:
+  - Every event type has an allowed payload, and wrong or foreign-family
+    payloads are rejected.
+  - `bool`/`int` separation, rejection of non-finite floats, and nonnegative
+    counts.
+  - Path, credential, and length redaction parametrized over every payload
+    string field.
+  - RAG gold-sentinel test: gold answers, gold evidence IDs, query and context
+    text are absent from `trace.jsonl` while present in `results.jsonl`.
+  - Trace latency equals results latency (RAG retrieval/generation, tool
+    model/tool `loop_latency_ms`), and the RAG measured interval covers only
+    `retrieve`/`generate`.
+  - Independent wall-budget and latency clocks in the tool loop.
+  - `trace_status` is null until the terminal manifest, and trace write
+    failures leave runs unaffected.
+  - Every `TrajectoryErrorCategory` round-trips through the trace.
+  - Byte-for-byte golden traces for MCQ (80 records), RAG (40), and tool
+    (`example-tools-v2`, 46).
+- Synthetic CLI runs: `mock_smoke.yaml` wrote 80 trace records;
+  `rag_synthetic_smoke.yaml` wrote 40 with `trace_status: complete`;
+  `tool_mock_smoke.yaml` wrote 16 with artifact schema 3 and
+  `trace_status: complete`. These show that the pipeline works. They say
+  nothing about model quality.
+- User-executed synthetic MCP CLI run `b8c37038a0774b4180758bc95e9e399d`
+  (`tool_mcp_smoke.yaml`): status `completed`, `runtime_type: mcp_stdio`,
+  `mcp-calculator-v1`, negotiated protocol `2025-11-25`, artifact schema 3,
+  `trace_status: complete`, 2 result records and 16 trace records (the
+  2026-10-13 checkpoint recorded 12 trace records under trace version 1). The
+  manifest's `completed_at` (2026-11-26T21:28 UTC) is later than commit
+  `21dcd9c` (perf_counter latency); the artifacts do not record a Git
+  revision, so this is not independently verified provenance. The MCP stdio
+  pytest results with `LLM_BENCHMARK_MCP_PYTHON` configured were not reported
+  for this checkpoint.
+- No real-model requests were made for this step.
+
+Known data-quality note: MCQ providers pass reported token counts through
+without a sign check, and `ProviderResponse`/`BenchmarkResult` do not validate
+them. A negative reported `input_tokens`, `total_output_tokens`,
+`reasoning_output_tokens`, or `total_tokens` (including one summed from them)
+would therefore appear as-is in `results.jsonl`. The derived
+`final_output_tokens` is guarded and becomes `null` instead. The MCQ trace
+mirrors `results.jsonl` and does not count-check these fields. Tool telemetry
+already maps negative reported values to `null`. Fixing the MCQ source is
+separate work.
+
+Comparability: tool runs recorded before this branch use artifact schema 2.
+Because `artifact_schema_version` is part of the tool run identity, their
+`run_fingerprint` differs from schema 3 runs, and they are not comparable with
+new runs. This includes the real-model trajectory smoke below.
+
 ## Real-model trajectory smoke (2026-11-26)
+
+> These runs used tool artifact schema 2 and trace version 1. Their
+> fingerprints are not comparable with runs from the unified-trace checkpoint
+> onward (artifact schema 3).
 
 Three user-executed LM Studio runs of `example-tools-v2` were reviewed from
 their manifests, summaries, and per-case results. Dates below use

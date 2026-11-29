@@ -112,6 +112,19 @@ PostgreSQL tests and Docker smoke recorded, PR squash-merged, tag `v0.2.0`.
 Optional after 2.3: `feature/rag-judge` — versioned judge (model/prompt/version
 recorded), groundedness as a separately flagged metric.
 
+Future work noted during 2.1 (not yet scheduled):
+
+- Content-addressed dataset upload: re-uploading identical content returns 409
+  without the existing record's ID, so repeat smokes must look it up. Consider
+  idempotent upload (return the existing record) or the existing ID in the 409
+  body.
+- `RagProviderError` carries no code, so `provider_failed` rows and trace
+  `error` events use a generic value; a provider error code would make them
+  specific.
+- MCQ providers accept negative reported token counts without a sign check
+  (see the data-quality note in [Validation](validation.md#unified-trace-checkpoint-2026-11-28)).
+- A summary-level `loop_latency_ms` aggregate for tool runs.
+
 ### S3 — Production-oriented
 
 Each item is its own branch/PR:

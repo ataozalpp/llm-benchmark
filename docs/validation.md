@@ -47,10 +47,37 @@ families); RAG runs now write `trace.jsonl`, and tool runs record
   2026-10-13 checkpoint recorded 12 trace records under trace version 1). The
   manifest's `completed_at` (2026-11-26T21:28 UTC) is later than commit
   `21dcd9c` (perf_counter latency); the artifacts do not record a Git
-  revision, so this is not independently verified provenance. The MCP stdio
-  pytest results with `LLM_BENCHMARK_MCP_PYTHON` configured were not reported
-  for this checkpoint.
+  revision, so this is not independently verified provenance.
+- User-executed full regression with `LLM_BENCHMARK_MCP_PYTHON` set to the
+  `.venv-mcp` Python and the offline environment: **3847 passed, 5 skipped in
+  111.54 seconds**. All five skips are `tests/test_postgresql.py` (no
+  `LLM_BENCHMARK_TEST_POSTGRES_URL`); every MCP stdio test ran and passed.
+- User-executed Docker Compose smoke of the RAG API (2026-11-28, default image,
+  no embeddings extra): `POST /api/v1/rag-runs` created run 8 (mock endpoint,
+  so the synthetic provider; BM25; `policy-qa-failure-cases-v1`), and the
+  worker completed it with 9/9 cases. Artifacts in
+  `/app/outputs/api/rag/61a2c263ec674b2c920aba845346be25/` were
+  `manifest.json`, `results.jsonl`, `summary.json`, and `trace.jsonl`. The
+  trace had 72 records (9 cases × 8 events; no `provider_failed` case), with
+  `schema_version: 2`, provider `synthetic`, and model `null`. The manifest
+  recorded status `completed`, `trace_status: complete`, RAG
+  `artifact_schema_version: 1` (unchanged), and run fingerprint
+  `c464bdfacced…`. Searching the trace for `/app/`, `Bearer`, and `api_key`
+  found no matches. Migration was not exercised: no migration changed.
 - No real-model requests were made for this step.
+
+Docker smoke procedure notes for repeat runs on a preserved stack:
+
+- The `postgres_data` named volume survives `docker compose down`, and uploaded
+  dataset identity is content-addressed. Re-uploading a fixture that an
+  earlier smoke registered (here `policy_qa_failure_cases.json`, first
+  uploaded for the 2026-11-10 checkpoint) returns 409 without the existing ID.
+  Find the existing dataset record instead (`GET /api/v1/datasets`) and use it
+  (here ID 11).
+- Pick a dataset whose task type is RAG (`rag_json`). Passing an MCQ dataset
+  (here ID 12) to `POST /api/v1/rag-runs` returns 409 "Registered run
+  configuration is invalid", because registration validation rejects a
+  non-RAG suite. That rejection created no run.
 
 Known data-quality note: MCQ providers pass reported token counts through
 without a sign check, and `ProviderResponse`/`BenchmarkResult` do not validate

@@ -4,7 +4,101 @@ This document summarizes completed software and local operational validation.
 The real-model results are small diagnostic smoke runs, not statistically
 sufficient model benchmarks.
 
+## Unified trace checkpoint (2026-11-28)
+
+`feature/unified-trace-wiring` (roadmap 2.1) moves MCQ, RAG, and tool runs to
+the shared trace schema v2 (event-specific payloads bound to evaluation
+families); RAG runs now write `trace.jsonl`, and tool runs record
+`loop_latency_ms` with tool artifact schema 3. See
+[Execution trace boundary](architecture.md#execution-trace-boundary).
+
+- Full forced-offline regression without the MCP server Python or the
+  PostgreSQL test URL: **3840 passed, 12 skipped**. Seven skips are MCP stdio
+  tests and five need PostgreSQL. Ruff passed. The stage results along the
+  branch were 3728 (schema and MCQ), 3802 (RAG), and 3837 (tool) passed, each
+  with 12 skipped.
+- New or rewritten coverage:
+  - Every event type has an allowed payload, and wrong or foreign-family
+    payloads are rejected.
+  - `bool`/`int` separation, rejection of non-finite floats, and nonnegative
+    counts.
+  - Path, credential, and length redaction parametrized over every payload
+    string field.
+  - RAG gold-sentinel test: gold answers, gold evidence IDs, query and context
+    text are absent from `trace.jsonl` while present in `results.jsonl`.
+  - Trace latency equals results latency (RAG retrieval/generation, tool
+    model/tool `loop_latency_ms`), and the RAG measured interval covers only
+    `retrieve`/`generate`.
+  - Independent wall-budget and latency clocks in the tool loop.
+  - `trace_status` is null until the terminal manifest, and trace write
+    failures leave runs unaffected.
+  - Every `TrajectoryErrorCategory` round-trips through the trace.
+  - Byte-for-byte golden traces for MCQ (80 records), RAG (40), and tool
+    (`example-tools-v2`, 46).
+- Synthetic CLI runs: `mock_smoke.yaml` wrote 80 trace records;
+  `rag_synthetic_smoke.yaml` wrote 40 with `trace_status: complete`;
+  `tool_mock_smoke.yaml` wrote 16 with artifact schema 3 and
+  `trace_status: complete`. These show that the pipeline works. They say
+  nothing about model quality.
+- User-executed synthetic MCP CLI run `b8c37038a0774b4180758bc95e9e399d`
+  (`tool_mcp_smoke.yaml`): status `completed`, `runtime_type: mcp_stdio`,
+  `mcp-calculator-v1`, negotiated protocol `2025-11-25`, artifact schema 3,
+  `trace_status: complete`, 2 result records and 16 trace records (the
+  2026-10-13 checkpoint recorded 12 trace records under trace version 1). The
+  manifest's `completed_at` (2026-11-26T21:28 UTC) is later than commit
+  `21dcd9c` (perf_counter latency); the artifacts do not record a Git
+  revision, so this is not independently verified provenance.
+- User-executed full regression with `LLM_BENCHMARK_MCP_PYTHON` set to the
+  `.venv-mcp` Python and the offline environment: **3847 passed, 5 skipped in
+  111.54 seconds**. All five skips are `tests/test_postgresql.py` (no
+  `LLM_BENCHMARK_TEST_POSTGRES_URL`); every MCP stdio test ran and passed.
+- User-executed Docker Compose smoke of the RAG API (2026-11-28, default image,
+  no embeddings extra): `POST /api/v1/rag-runs` created run 8 (mock endpoint,
+  so the synthetic provider; BM25; `policy-qa-failure-cases-v1`), and the
+  worker completed it with 9/9 cases. Artifacts in
+  `/app/outputs/api/rag/61a2c263ec674b2c920aba845346be25/` were
+  `manifest.json`, `results.jsonl`, `summary.json`, and `trace.jsonl`. The
+  trace had 72 records (9 cases × 8 events; no `provider_failed` case), with
+  `schema_version: 2`, provider `synthetic`, and model `null`. The manifest
+  recorded status `completed`, `trace_status: complete`, RAG
+  `artifact_schema_version: 1` (unchanged), and run fingerprint
+  `c464bdfacced…`. Searching the trace for `/app/`, `Bearer`, and `api_key`
+  found no matches. Migration was not exercised: no migration changed.
+- No real-model requests were made for this step.
+
+Docker smoke procedure notes for repeat runs on a preserved stack:
+
+- The `postgres_data` named volume survives `docker compose down`, and uploaded
+  dataset identity is content-addressed. Re-uploading a fixture that an
+  earlier smoke registered (here `policy_qa_failure_cases.json`, first
+  uploaded for the 2026-11-10 checkpoint) returns 409 without the existing ID.
+  Find the existing dataset record instead (`GET /api/v1/datasets`) and use it
+  (here ID 11).
+- Pick a dataset whose task type is RAG (`rag_json`). Passing an MCQ dataset
+  (here ID 12) to `POST /api/v1/rag-runs` returns 409 "Registered run
+  configuration is invalid", because registration validation rejects a
+  non-RAG suite. That rejection created no run.
+
+Known data-quality note: MCQ providers pass reported token counts through
+without a sign check, and `ProviderResponse`/`BenchmarkResult` do not validate
+them. A negative reported `input_tokens`, `total_output_tokens`,
+`reasoning_output_tokens`, or `total_tokens` (including one summed from them)
+would therefore appear as-is in `results.jsonl`. The derived
+`final_output_tokens` is guarded and becomes `null` instead. The MCQ trace
+mirrors `results.jsonl` and does not count-check these fields. Tool telemetry
+already maps negative reported values to `null`. Fixing the MCQ source is
+separate work.
+
+Comparability: tool runs recorded before this branch use artifact schema 2.
+Because `artifact_schema_version` is part of the tool run identity, their
+`run_fingerprint` differs from schema 3 runs, and they are not comparable with
+new runs. This includes the real-model trajectory smoke below.
+
 ## Real-model trajectory smoke (2026-11-26)
+
+> These runs used tool artifact schema 2 and trace version 1. Their
+> fingerprints are not comparable with runs from the unified-trace checkpoint
+> onward (artifact schema 3).
 
 Three user-executed LM Studio runs of `example-tools-v2` were reviewed from
 their manifests, summaries, and per-case results. Dates below use

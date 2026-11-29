@@ -19,8 +19,15 @@ from .storage import append_result, write_json, write_jsonl
 from .task_adapters import DEFAULT_TASK_ADAPTER, TaskAdapter
 from .trace import (
     InMemoryTraceRecorder,
-    TraceEventData,
+    McqEvaluation,
+    McqModelRequest,
+    McqModelResponse,
+    McqScenarioCompleted,
+    ScenarioStarted,
+    TraceError,
     TraceEventType,
+    TraceFamily,
+    TracePayload,
     TraceRecorder,
     TraceRecorderFactory,
     serialize_trace_event,
@@ -54,7 +61,7 @@ def _evaluate(
         run_id=run_id,
         sample_id=example.sample_id,
         model=model_config.model_id,
-        data=TraceEventData(
+        data=ScenarioStarted(
             provider=model_config.provider,
             task_type=task_adapter.task_type,
         ),
@@ -69,7 +76,7 @@ def _evaluate(
         run_id=run_id,
         sample_id=example.sample_id,
         model=model_config.model_id,
-        data=TraceEventData(
+        data=McqModelRequest(
             provider=model_config.provider,
             reasoning_mode=model_config.reasoning,
             output_budget_provenance=model_config.output_budget_provenance,
@@ -87,7 +94,7 @@ def _evaluate(
             run_id=run_id,
             sample_id=example.sample_id,
             model=model_config.model_id,
-            data=TraceEventData(
+            data=TraceError(
                 stage="provider_execution",
                 error_type=type(exc).__name__,
             ),
@@ -102,7 +109,7 @@ def _evaluate(
         run_id=run_id,
         sample_id=example.sample_id,
         model=model_config.model_id,
-        data=TraceEventData(
+        data=McqModelResponse(
             request_status=response.request_status,
             input_tokens=response.input_tokens,
             total_output_tokens=response.total_output_tokens,
@@ -124,7 +131,7 @@ def _evaluate(
             run_id=run_id,
             sample_id=example.sample_id,
             model=model_config.model_id,
-            data=TraceEventData(
+            data=TraceError(
                 stage="task_evaluation",
                 error_type=type(exc).__name__,
             ),
@@ -137,9 +144,7 @@ def _evaluate(
         run_id=run_id,
         sample_id=example.sample_id,
         model=model_config.model_id,
-        data=TraceEventData(
-            request_status=response.request_status,
-            parse_status=outcome.parse_status,
+        data=McqEvaluation(
             evaluation_status=outcome.evaluation_status,
             is_correct=outcome.is_correct,
         ),
@@ -201,7 +206,7 @@ def _evaluate(
         run_id=run_id,
         sample_id=example.sample_id,
         model=model_config.model_id,
-        data=TraceEventData(
+        data=McqScenarioCompleted(
             request_status=result.request_status,
             parse_status=result.parse_status,
             evaluation_status=result.evaluation_status,
@@ -216,7 +221,7 @@ def execute_benchmark(
     *,
     dataset_loader: Callable[[DatasetConfig], list[DatasetExample]] = load_examples,
     task_adapter: TaskAdapter = DEFAULT_TASK_ADAPTER,
-    trace_recorder_factory: TraceRecorderFactory = InMemoryTraceRecorder,
+    trace_recorder_factory: TraceRecorderFactory | None = None,
 ) -> PipelineExecution:
     recorder = _create_trace_recorder(trace_recorder_factory)
 
@@ -303,14 +308,21 @@ def execute_benchmark(
     return PipelineExecution(run_dir=run_dir, summary=summary, results=tuple(results))
 
 
-def _create_trace_recorder(factory: TraceRecorderFactory) -> TraceRecorder:
+def _new_mcq_recorder() -> TraceRecorder:
+    return InMemoryTraceRecorder(family=TraceFamily.MCQ)
+
+
+def _create_trace_recorder(factory: TraceRecorderFactory | None) -> TraceRecorder:
+    if factory is None:
+        return _new_mcq_recorder()
     try:
         recorder = factory()
-        if recorder.events():
-            return InMemoryTraceRecorder()
+        # MCQ runs only accept a fresh recorder bound to the MCQ family.
+        if recorder.family is not TraceFamily.MCQ or recorder.events():
+            return _new_mcq_recorder()
         return recorder
     except Exception:
-        return InMemoryTraceRecorder()
+        return _new_mcq_recorder()
 
 
 def _record_trace(
@@ -318,9 +330,9 @@ def _record_trace(
     event_type: TraceEventType,
     *,
     run_id: str,
+    data: TracePayload,
     sample_id: str | None = None,
     model: str | None = None,
-    data: TraceEventData | None = None,
 ) -> None:
     try:
         recorder.record(

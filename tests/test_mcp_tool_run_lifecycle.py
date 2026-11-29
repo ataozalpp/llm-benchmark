@@ -69,7 +69,7 @@ def test_manifest_completion_waits_for_session_close(
 
         manifest_path = next(config.output_dir.glob("*/manifest.json"))
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        states_at_close.append(manifest["status"])
+        states_at_close.append((manifest["status"], manifest["trace_status"]))
 
         if fail_on_close:
             raise RuntimeError("private cleanup error")
@@ -91,8 +91,10 @@ def test_manifest_completion_waits_for_session_close(
     manifest_path = next(config.output_dir.glob("*/manifest.json"))
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    assert states_at_close == ["running"]
+    # The deferred (still running) manifest leaves trace_status unset.
+    assert states_at_close == [("running", None)]
     assert manifest["status"] == ("failed" if fail_on_close else "completed")
+    assert manifest["trace_status"] == "complete"
     assert manifest["tool_catalog_hash"] == fingerprint(catalog)
     assert manifest["runtime_metadata"]["protocol_version"] == ("test-protocol")
     assert "private cleanup error" not in manifest_path.read_text(encoding="utf-8")
@@ -160,6 +162,7 @@ def test_mcp_run_failure_artifacts_and_sanitization(monkeypatch, tmp_path, stage
         assert manifest["status"] == "failed"
         assert manifest["completed_case_count"] == 0
         assert manifest["error_code"] == "tool_run_failed"
+        assert manifest["trace_status"] == "complete"
         assert not (directory / "summary.json").exists()
         for path in directory.iterdir():
             assert "private failure detail" not in path.read_text(encoding="utf-8")

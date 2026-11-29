@@ -16,7 +16,11 @@ from llm_benchmark.tool_use.external.schema import validate_external_tool_schema
 from llm_benchmark.tool_use.loop import ConversationProvider, ToolLoopResult
 from llm_benchmark.tool_use.requests import ToolConversationRequest
 from llm_benchmark.tool_use.scenarios import ToolScenario
-from llm_benchmark.tool_use.suite import ToolSuiteResult, run_tool_suite
+from llm_benchmark.tool_use.suite import (
+    ToolSuiteResult,
+    ToolTraceObserver,
+    run_tool_suite,
+)
 
 
 def run_external_tool_suite(
@@ -30,7 +34,7 @@ def run_external_tool_suite(
         [ToolScenario, ToolLoopResult, ToolEvaluationResult], None
     ]
     | None = None,
-    observer: Callable[[str, str, dict[str, object]], None] | None = None,
+    observer: ToolTraceObserver | None = None,
 ) -> ToolSuiteResult:
     """Admit the catalog before the suite calls execution factories.
 

@@ -366,8 +366,13 @@ it does not pin weights, quantization, or chat template.
 Each run writes `outputs/rag/<run_id>/`:
 
 - `manifest.json`: identity, suite ID, retriever profile, generation settings,
-  scenario IDs, Python version, timestamps, status, completed case count, and,
-  for dense/hybrid, embedding runtime, load policy, and input statistics.
+  scenario IDs, Python version, timestamps, status, completed case count,
+  `trace_status`, and, for dense/hybrid, embedding runtime, load policy, and
+  input statistics. `trace_status` is `null` while the run is `running` and
+  `complete` or `incomplete` only on the terminal (`completed`/`failed`)
+  manifest; it is meaningful only there. It reports whether every recorded
+  trace event was persisted, not whether the run succeeded, and is outside the
+  identity.
 - `results.jsonl`: one row per processed case, appended and fsynced before the
   next query. Rows contain status, `failure_code` (parse failure code for
   `invalid_response`, otherwise null), retrieved and context chunk IDs, the raw
@@ -378,6 +383,26 @@ Each run writes `outputs/rag/<run_id>/`:
   `invalid_response_reasons` and `answer_exact_match_given_full_context`) plus `model_load_ms`,
   `index_build_ms`, `retrieval_total_ms`, `generation_total_ms`, and
   `wall_time_ms`. It is written only for completed runs.
+- `trace.jsonl`: shared trace schema v2, streamed and fsynced per event. Per
+  query: `scenario_started → retrieval_query → retrieval_result →
+  model_request → model_response → [error] → [final_answer] → task_evaluation
+  → scenario_completed`. `final_answer` is absent for `incomplete_response`
+  and `provider_failed`; `error` appears only for `provider_failed`.
+  Payloads carry counts, statuses, and latencies only: `requested_k`, retrieved
+  and context chunk counts, context character count, finish reason, token
+  counts, citation count, `abstained`, and `answer_exact_match`. Gold answers,
+  gold evidence IDs, answerability, query, context and answer text, and chunk
+  ID lists are never written. Trace write failures leave the run unaffected
+  and set `trace_status: incomplete`. See
+  [Execution trace boundary](architecture.md#execution-trace-boundary) for the
+  full event table.
+
+Retrieval and generation latency are measured once in `run_rag_suite` with
+`time.perf_counter`: exactly the `retriever.retrieve` call and exactly the
+`provider.generate` call (including a failing one). The same values appear in
+`results.jsonl`, the summary totals, and the trace. `RagProviderError` carries
+no code, so a `provider_failed` row has `failure_code: null` and its trace
+`error` event uses the generic `error_type: provider_failed`.
 
 Expected case-level outcomes (provider failure, invalid answer JSON,
 incomplete generation) are rows, not run failures. Unexpected failures,
@@ -516,8 +541,10 @@ file offers no dense/hybrid profiles.
 `rag_case_results` stores, per query, answerability, status, failure code,
 retrieved and context chunk IDs, raw response and finish reason, parsed
 answer, evaluation, token counts, and latencies. Context text and reference
-answers are not stored. Artifacts are written as for the CLI under
-`outputs/api/rag/<run_id>/`; database rows and files are not one
+answers are not stored. Artifacts, including `trace.jsonl` and the terminal
+`trace_status`, are written as for the CLI under
+`outputs/api/rag/<run_id>/`; traces are not stored in the database. Database
+rows and files are not one
 cross-storage transaction. A run whose suite file no longer matches its
 checksum fails without results.
 

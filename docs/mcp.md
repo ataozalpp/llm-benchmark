@@ -186,11 +186,26 @@ The discovered catalog and runtime metadata contribute to the run fingerprint.
 Existing local config hashes exclude the new default runtime fields to preserve
 compatibility. Local runs do not import the MCP SDK.
 
+MCP runs use the same artifact contract as local tool runs: artifact schema 3
+(`artifact_schema_version`, result-row `schema_version`), with
+`provider_outcomes[].loop_latency_ms` and `tool_outcomes[].loop_latency_ms` in
+`results.jsonl`, and `trace.jsonl` in the shared trace schema v2. The MCP suite
+delegates to `run_tool_suite`, so its events and order match the local runtime.
+For `example-tools-v1`, a synthetic MCP run writes 16 trace records: 10 for
+`calculator-multiply` and 6 for `direct-answer`. The earlier 12-record runs
+used trace version 1, without `final_answer` and `task_evaluation`. For an MCP
+tool call, `loop_latency_ms` covers the validating executor's argument check and
+the stdio round trip to the server. The manifest's `trace_status` stays `null`
+through step 4 below and becomes `complete` or `incomplete` only when step 5 or
+a failure finalizes the manifest. See
+[Execution trace boundary](architecture.md#execution-trace-boundary).
+
 Artifact lifecycle:
 
 1. Resolve launch settings and prepare the MCP session/catalog.
 2. Create the run artifacts and a `running` manifest.
-3. Run the suite through the existing result and trace callbacks.
+3. Run the suite through the existing result and trace callbacks; trace events
+   are appended to `trace.jsonl` as they occur.
 4. Write the summary while leaving the manifest `running`.
 5. Close the MCP session, then mark the manifest `completed`.
 

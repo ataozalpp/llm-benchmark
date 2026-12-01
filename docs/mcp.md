@@ -179,7 +179,8 @@ command. This source-checkout launch profile resolves the server module relative
 to the current project root. The Python service also accepts `project_root`.
 
 The command prints a run ID and output directory. Each run contains
-`manifest.json`, `summary.json`, `results.jsonl`, and `trace.jsonl`. The manifest
+`environment.json` (provenance, outside the fingerprint), `manifest.json`,
+`summary.json`, `results.jsonl`, and `trace.jsonl`. The manifest
 records `runtime_type: mcp_stdio`, `runtime_version: mcp-calculator-v1`, and
 `runtime_metadata` containing the calculator profile and negotiated protocol.
 The discovered catalog and runtime metadata contribute to the run fingerprint.

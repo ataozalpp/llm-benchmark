@@ -23,6 +23,7 @@ services:
       dockerfile: Dockerfile
       args:
         INSTALL_EMBEDDINGS: ${INSTALL_EMBEDDINGS:-false}
+        LLM_BENCHMARK_GIT_REVISION: ${LLM_BENCHMARK_GIT_REVISION:-}
     image: llm-benchmark-poc:local
     depends_on:
       postgres:
@@ -42,6 +43,7 @@ services:
       dockerfile: Dockerfile
       args:
         INSTALL_EMBEDDINGS: ${INSTALL_EMBEDDINGS:-false}
+        LLM_BENCHMARK_GIT_REVISION: ${LLM_BENCHMARK_GIT_REVISION:-}
     image: llm-benchmark-poc:local
     depends_on:
       migrate:

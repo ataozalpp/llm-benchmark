@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from llm_benchmark import runner
 from llm_benchmark.config import load_config
 from llm_benchmark.models import DatasetExample, ProviderResponse
 from llm_benchmark.runner import _evaluate, execute_benchmark, run_benchmark
@@ -637,3 +638,32 @@ def test_runner_replaces_recorder_of_another_family(tmp_path: Path) -> None:
         "task_evaluation",
         "scenario_completed",
     ]
+
+
+def _fake_environment(commit: str):
+    return lambda: {"git_commit": commit, "git_dirty": False, "git_commit_source": "git"}
+
+
+def test_run_fingerprint_is_independent_of_git_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(
+        Path("configs/mock_smoke.yaml"),
+        [
+            f"output_dir={json.dumps(str(tmp_path))}",
+            'dataset.sample_ids=["q01"]',
+            "dataset.sample_size=1",
+        ],
+    )
+
+    monkeypatch.setattr(runner, "environment_snapshot", _fake_environment("1" * 40))
+    first = execute_benchmark(config)
+    monkeypatch.setattr(runner, "environment_snapshot", _fake_environment("2" * 40))
+    second = execute_benchmark(config)
+
+    assert first.summary["run_fingerprint"] == second.summary["run_fingerprint"]
+    assert first.summary["fingerprint_version"] == 2
+    assert runner.MCQ_FINGERPRINT_VERSION == 2
+    environment = json.loads((first.run_dir / "environment.json").read_text("utf-8"))
+    assert environment["git_commit"] == "1" * 40
+    assert "1" * 40 not in (first.run_dir / "summary.json").read_text("utf-8")

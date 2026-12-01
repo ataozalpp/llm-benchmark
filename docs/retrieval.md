@@ -214,11 +214,16 @@ Every invocation creates a fresh UUID directory under the configured output:
 
 ```text
 outputs/retrieval/<run_id>/
+  environment.json
   manifest.json
   results.jsonl
   summary.json
 ```
 
+- `environment.json`: runtime and code provenance (`git_commit`, `git_dirty`,
+  `git_commit_source`, Python, packages), written once before the first
+  manifest. It is outside the identity; see
+  [Identity vs provenance](architecture.md#identity-vs-provenance).
 - `manifest.json`: artifact schema version 1, content hashes/fingerprint,
   retriever profile, Python version, K, ordered query IDs, timestamps, status,
   and completed-case count. The human-readable suite ID is metadata; changing

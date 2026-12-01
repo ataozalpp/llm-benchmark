@@ -33,6 +33,11 @@ from .trace import (
     serialize_trace_event,
 )
 
+# Version 2 removed the Git revision: the fingerprint is experiment identity
+# (config, dataset, prompt, parser/evaluator); code origin is provenance and is
+# recorded in environment.json only.
+MCQ_FINGERPRINT_VERSION = 2
+
 
 @dataclass(frozen=True)
 class PipelineExecution:
@@ -245,7 +250,7 @@ def execute_benchmark(
         "prompt_template_hash": task_prompt_hash,
         "parser_version": config.evaluation.parser_version,
         "evaluator_version": config.evaluation.evaluator_version,
-        "git_revision": environment["git_commit"],
+        "fingerprint_version": MCQ_FINGERPRINT_VERSION,
     }
     run_fingerprint = canonical_hash(fingerprint_parts)
     write_json(run_dir / "resolved_config.json", resolved)
@@ -285,6 +290,7 @@ def execute_benchmark(
         "resolved_config_hash": config_hash,
         "dataset_manifest_hash": manifest_hash,
         "run_fingerprint": run_fingerprint,
+        "fingerprint_version": MCQ_FINGERPRINT_VERSION,
         "prompt_template_hash": task_prompt_hash,
         "parser_version": config.evaluation.parser_version,
         "evaluator_version": config.evaluation.evaluator_version,

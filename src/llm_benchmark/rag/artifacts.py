@@ -19,7 +19,7 @@ class RagArtifactWriter:
         (directory / "results.jsonl").touch(exist_ok=False)
 
     def write_json(self, name: str, value: object) -> None:
-        if name not in {"manifest.json", "summary.json"}:
+        if name not in {"environment.json", "manifest.json", "summary.json"}:
             raise ValueError("Unknown RAG artifact.")
         target = self.directory / name
         temporary = target.with_suffix(".tmp")

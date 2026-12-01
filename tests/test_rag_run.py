@@ -836,3 +836,28 @@ def test_execute_returns_rows_matching_artifacts(tmp_path, forbid_embedder):
     assert execution.manifest == read_json(execution.run_dir / "manifest.json")
     assert execution.summary == read_json(execution.run_dir / "summary.json")
     assert execution.manifest["status"] == "completed"
+
+
+def fake_environment(commit):
+    return lambda: {"git_commit": commit, "git_dirty": False, "git_commit_source": "git"}
+
+
+def test_environment_records_code_origin_outside_identity(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_service, "environment_snapshot", fake_environment("1" * 40))
+    first, _ = run(tmp_path)
+    monkeypatch.setattr(run_service, "environment_snapshot", fake_environment("2" * 40))
+    second, _ = run(tmp_path)
+
+    environment = read_json(first / "environment.json")
+    assert environment["git_commit"] == "1" * 40
+    assert environment["git_dirty"] is False
+    assert environment["git_commit_source"] == "git"
+    one, two = read_json(first / "manifest.json"), read_json(second / "manifest.json")
+    assert one["run_fingerprint"] == two["run_fingerprint"]
+    assert "1" * 40 not in (first / "manifest.json").read_text(encoding="utf-8")
+
+
+def test_real_environment_snapshot_has_origin_keys(tmp_path):
+    run_dir, _ = run(tmp_path)
+    environment = read_json(run_dir / "environment.json")
+    assert {"git_commit", "git_dirty", "git_commit_source"} <= environment.keys()

@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from llm_benchmark.cli import main
+from llm_benchmark.tool_use import run_service
 from llm_benchmark.tool_use.builtin_tools import create_example_tool_registry
 from llm_benchmark.tool_use.calling import NormalizationToolTurn
 from llm_benchmark.tool_use.demo_provider import DemoToolProvider
@@ -492,3 +493,28 @@ def test_trajectory_example_configs_load():
 def test_unknown_suite_is_rejected_by_config():
     with pytest.raises(ValueError):
         ToolRunConfig(suite="example-tools-v3")
+
+
+def fake_environment(commit):
+    return lambda: {"git_commit": commit, "git_dirty": False, "git_commit_source": "git"}
+
+
+def test_environment_records_code_origin_outside_identity(tmp_path, monkeypatch):
+    config = ToolRunConfig(output_dir=tmp_path)
+    monkeypatch.setattr(run_service, "environment_snapshot", fake_environment("1" * 40))
+    first, _ = run_tool_benchmark(config)
+    monkeypatch.setattr(run_service, "environment_snapshot", fake_environment("2" * 40))
+    second, _ = run_tool_benchmark(config)
+
+    environment = read_json(first / "environment.json")
+    assert environment["git_commit"] == "1" * 40
+    assert environment["git_commit_source"] == "git"
+    one, two = read_json(first / "manifest.json"), read_json(second / "manifest.json")
+    assert one["run_fingerprint"] == two["run_fingerprint"]
+    assert "1" * 40 not in (first / "manifest.json").read_text(encoding="utf-8")
+
+
+def test_real_environment_snapshot_has_origin_keys(tmp_path):
+    directory, _ = run_tool_benchmark(ToolRunConfig(output_dir=tmp_path))
+    environment = read_json(directory / "environment.json")
+    assert {"git_commit", "git_dirty", "git_commit_source"} <= environment.keys()

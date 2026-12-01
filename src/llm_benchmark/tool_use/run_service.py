@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from llm_benchmark.providers import OpenAICompatibleProvider
+from llm_benchmark.reproducibility import environment_snapshot
 from llm_benchmark.tool_use.artifacts import ToolArtifactWriter, fingerprint
 from llm_benchmark.tool_use.builtin_tools import create_example_tool_registry
 from llm_benchmark.tool_use.demo_provider import DemoToolProvider
@@ -215,6 +216,8 @@ def _run_tool_benchmark_with_artifacts(
     if runtime_metadata is not None:
         manifest["runtime_metadata"] = runtime_metadata
 
+    # Provenance only; never part of the run identity.
+    writer.write_json("environment.json", environment_snapshot())
     trace = JsonlTraceRecorder(writer.directory / "trace.jsonl", family=TraceFamily.TOOL)
     trace_model = config.model.model_id if config.model is not None else None
     completion = _ToolRunCompletion(writer=writer, manifest=manifest, trace=trace)

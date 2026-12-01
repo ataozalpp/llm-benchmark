@@ -691,3 +691,29 @@ def test_truncate_policy_and_statistics_reach_manifest(
         "encoded_query_count": 4,
         "over_limit_query_count": 1,
     }
+
+
+def fake_environment(commit):
+    return lambda: {"git_commit": commit, "git_dirty": False, "git_commit_source": "git"}
+
+
+def test_environment_records_code_origin_outside_identity(config_path, monkeypatch):
+    loaded = run_config.load_retrieval_run_config(config_path)
+    monkeypatch.setattr(run_service, "environment_snapshot", fake_environment("1" * 40))
+    first, _ = run_service.run_retrieval_benchmark(loaded)
+    monkeypatch.setattr(run_service, "environment_snapshot", fake_environment("2" * 40))
+    second, _ = run_service.run_retrieval_benchmark(loaded)
+
+    environment = read_json(first / "environment.json")
+    assert environment["git_commit"] == "1" * 40
+    assert environment["git_commit_source"] == "git"
+    one, two = read_json(first / "manifest.json"), read_json(second / "manifest.json")
+    assert one["run_fingerprint"] == two["run_fingerprint"]
+    assert "1" * 40 not in (first / "manifest.json").read_text(encoding="utf-8")
+
+
+def test_real_environment_snapshot_has_origin_keys(config_path):
+    loaded = run_config.load_retrieval_run_config(config_path)
+    directory, _ = run_service.run_retrieval_benchmark(loaded)
+    environment = read_json(directory / "environment.json")
+    assert {"git_commit", "git_dirty", "git_commit_source"} <= environment.keys()

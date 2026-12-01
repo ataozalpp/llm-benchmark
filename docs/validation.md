@@ -4,6 +4,49 @@ This document summarizes completed software and local operational validation.
 The real-model results are small diagnostic smoke runs, not statistically
 sufficient model benchmarks.
 
+## Code provenance checkpoint (2026-11-30)
+
+`chore/record-git-revision` records code origin in every evaluation family. See
+[Identity vs provenance](architecture.md#identity-vs-provenance).
+
+- Artifacts now record `git_commit`, `git_dirty`, and `git_commit_source` in
+  `environment.json` for MCQ, tool, retrieval, and RAG runs, on both the CLI and
+  API/worker paths. **Earlier tool, retrieval, and RAG records have unverified
+  origin.** This includes the runs above in this document noted as "the
+  artifacts do not record a Git revision".
+- The MCQ `run_fingerprint` definition changed: `fingerprint_version` is now 2
+  and the Git revision was removed. **Earlier MCQ fingerprints cannot be
+  compared with new ones.** Earlier MCQ runs already record `git_commit` in their
+  `environment.json`.
+- Full forced-offline regression without the MCP server Python or the
+  PostgreSQL test URL: **3866 passed, 12 skipped** (previously 3840 passed).
+  Ruff passed. The skips are the same: seven MCP stdio, five PostgreSQL.
+- New coverage (`tests/test_reproducibility.py` uses a real temporary Git
+  repository and passes explicit identity and `commit.gpgsign=false`):
+  - Clean repository records HEAD.
+  - A modified tracked file is dirty; a new untracked file is not.
+  - Repository wins over `LLM_BENCHMARK_GIT_REVISION`; the variable is used
+    only outside a repository.
+  - Invalid variable, missing `git`, timeout, and non-repository give null.
+  - Per family, two runs with different faked commits have the same
+    `run_fingerprint`, and the commit is absent from the manifest or summary.
+  - The RAG API artifact directory contains `environment.json`.
+- Synthetic CLI runs (`mock_smoke`, `tool_mock_smoke`, `retrieval_keyword_smoke`,
+  `rag_synthetic_smoke`) each wrote `environment.json` with
+  `git_commit = 7771cf2…`, `git_commit_source: git`, and `git_dirty: true`
+  (uncommitted tracked changes at the time).
+- Repository-independent working directory: `retrieval-run` started from
+  `%TEMP%` with an absolute config path still recorded the checkout's HEAD.
+  The MCQ `mock_smoke.yaml` run from `%TEMP%` failed before execution for an
+  unrelated reason: its dataset path resolves relative to the working
+  directory. Independence from the working directory is covered by the
+  `repository_root` unit tests.
+- Docker Compose smoke not yet executed for this step. Expected results:
+  - Built with `LLM_BENCHMARK_GIT_REVISION`: `git_commit` set,
+    `git_dirty: null`, `git_commit_source: env`.
+  - Built without it: all three fields null.
+- No real-model requests were made for this step.
+
 ## Unified trace checkpoint (2026-11-28)
 
 `feature/unified-trace-wiring` (roadmap 2.1) moves MCQ, RAG, and tool runs to

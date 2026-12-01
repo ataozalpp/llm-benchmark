@@ -365,6 +365,10 @@ it does not pin weights, quantization, or chat template.
 
 Each run writes `outputs/rag/<run_id>/`:
 
+- `environment.json`: runtime and code provenance (`git_commit`, `git_dirty`,
+  `git_commit_source`, Python, packages), written once before the first
+  manifest. It is outside the identity; see
+  [Identity vs provenance](architecture.md#identity-vs-provenance).
 - `manifest.json`: identity, suite ID, retriever profile, generation settings,
   scenario IDs, Python version, timestamps, status, completed case count,
   `trace_status`, and, for dense/hybrid, embedding runtime, load policy, and

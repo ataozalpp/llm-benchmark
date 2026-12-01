@@ -204,6 +204,8 @@ def test_synthetic_bm25_run_end_to_end(rag_api, fake_embeddings):
     manifest = json.loads((artifacts / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["generation"] == {"provider": "synthetic"}
     assert manifest["prompt_version"] == "rag-grounded-json-v1"
+    environment = json.loads((artifacts / "environment.json").read_text(encoding="utf-8"))
+    assert {"git_commit", "git_dirty", "git_commit_source"} <= environment.keys()
 
 
 def test_mcq_results_route_rejects_rag_runs_and_vice_versa(rag_api):

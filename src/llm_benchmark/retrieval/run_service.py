@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from ..reproducibility import environment_snapshot
 from .artifacts import RetrievalArtifactWriter
 from .bm25 import BM25Retriever
 from .dataset import load_retrieval_dataset
@@ -166,6 +167,8 @@ def run_retrieval_benchmark(
 
     try:
         writer = RetrievalArtifactWriter(loaded.output_dir / run_id)
+        # Provenance only; never part of the run identity.
+        writer.write_json("environment.json", environment_snapshot())
         writer.write_json("manifest.json", manifest)
         result = run_retrieval_suite(
             chunks=dataset.chunks,

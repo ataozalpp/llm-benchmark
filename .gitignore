@@ -36,6 +36,7 @@ dist/
 # Editors and operating system
 .vscode/
 .idea/
+.claude/settings.local.json
 .DS_Store
 Thumbs.db
 

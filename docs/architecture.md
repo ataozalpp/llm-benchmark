@@ -44,7 +44,7 @@ The implementation currently provides two execution paths:
 | Runner | `src/llm_benchmark/runner.py` | Orchestrate provider execution, timing and telemetry, write artifacts, and aggregate metrics |
 | Metrics | `src/llm_benchmark/metrics.py` | Quality, reliability, token, latency, and category aggregation |
 | Artifact storage | `src/llm_benchmark/storage.py` | Append JSONL and atomically replace individual JSON files |
-| Reproducibility | `src/llm_benchmark/reproducibility.py` | Canonical hashes and runtime/Git environment metadata |
+| Reproducibility | `src/llm_benchmark/reproducibility.py` | Canonical hashes and the shared best-effort `environment_snapshot()` (runtime and code provenance) used by all four evaluation families |
 | Database foundation | `src/llm_benchmark/db/engine.py`, `models.py` | SQLAlchemy engine/session, portable ORM schema, SQLite foreign keys |
 | Repositories | `src/llm_benchmark/db/repositories.py` | Transactional persistence rules and immutable records |
 | Registered config resolver | `src/llm_benchmark/run_resolution.py` | Build a safe RunConfig from active registry records |
@@ -1325,6 +1325,64 @@ CLI runs write under `outputs/<run_id>/`. Registered Run API executions use
 `outputs/api/<run_id>/` by default and additionally persist run/sample records.
 Filesystem artifacts and database records are deliberately both retained, but
 they do not form a single cross-storage transaction.
+
+### Identity vs provenance
+
+All four evaluation families (MCQ, tool, retrieval, RAG; CLI and API/worker
+paths) write `environment.json` next to their other artifacts. MCQ already did;
+tool, retrieval and RAG write it once, right after the run directory is created
+and before the first `manifest.json`.
+
+- **Identity** (`run_fingerprint`, manifest identity hashes) is the experiment:
+  resolved config, dataset/suite content, prompt template, parser/evaluator and
+  other version constants. Behavior changes reach it through those version
+  constants.
+- **Provenance** (`environment.json`) is where and with which code a run was
+  executed: Python, OS, installed packages, `pyproject_sha256`, and the code
+  origin fields `git_commit`, `git_dirty`, `git_commit_source`. Provenance never
+  enters a fingerprint, so the same experiment from a CLI checkout and a Docker
+  worker has the same identity.
+
+The MCQ summary records `fingerprint_version: 2`. Version 1 included the Git
+revision in `run_fingerprint`; version 2 removed it, so MCQ fingerprints from
+before and after this change are not comparable.
+
+Code origin is best-effort and never fails a run or invents a value. The
+precedence is **git → environment variable → null**:
+
+1. `git rev-parse HEAD` runs in the installed package directory (not the process
+   working directory). If that is inside a repository: `git_commit` = HEAD,
+   `git_dirty` from `git status --porcelain --untracked-files=no`,
+   `git_commit_source = "git"`. A live repository wins even if the variable is
+   set, so a stale SHA left in a shell cannot be recorded as the origin.
+2. Otherwise, if `LLM_BENCHMARK_GIT_REVISION` (stripped, lower-cased) matches
+   `^[0-9a-f]{7,40}$`: `git_commit` = that value, `git_dirty = null` (unknown),
+   `git_commit_source = "env"`.
+3. Otherwise (no git, not a repository, timeout, missing or invalid variable):
+   all three are `null`.
+
+Limitations: `git_commit` from git assumes an editable install (`pip install -e`),
+where the package directory is the checkout. `git_dirty` considers tracked files
+only; a new untracked module is not detected. The `env` source is a value the
+builder supplied and is not verified against the image contents.
+
+Docker images do not contain `.git` (`.dockerignore`), and the package is
+installed into site-packages, so the variable is the only source there. Pass it
+as a build argument only for the build, so it does not linger in the shell for
+later local runs:
+
+```powershell
+$env:LLM_BENCHMARK_GIT_REVISION = git rev-parse HEAD; docker compose build; Remove-Item Env:LLM_BENCHMARK_GIT_REVISION
+```
+
+Build the image from a clean working tree and from a committed revision.
+`git status --porcelain --untracked-files=no` must print nothing before the
+build. Inside the container `git_dirty` is always `null`, so uncommitted
+changes would be recorded under a SHA that does not contain them.
+
+The `Dockerfile` turns the build argument into an image `ENV`, so the `api` and
+`worker` services (same image) both see it. Built without it, all three fields
+are `null`.
 
 ## Current security and operational boundaries
 

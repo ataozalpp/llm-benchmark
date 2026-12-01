@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..providers import JsonTransport
+from ..reproducibility import environment_snapshot
 from ..retrieval.embedding_runtime import collect_embedding_runtime
 from ..retrieval.factory import build_retriever
 from ..retrieval.run_config import build_retrieval_profile
@@ -198,6 +199,8 @@ def execute_rag_benchmark(
 
     try:
         writer = RagArtifactWriter(loaded.output_dir / run_id)
+        # Provenance only; never part of the run identity.
+        writer.write_json("environment.json", environment_snapshot())
         trace = JsonlTraceRecorder(
             writer.directory / "trace.jsonl", family=TraceFamily.RAG
         )

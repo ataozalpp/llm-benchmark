@@ -41,10 +41,20 @@ sufficient model benchmarks.
   unrelated reason: its dataset path resolves relative to the working
   directory. Independence from the working directory is covered by the
   `repository_root` unit tests.
-- Docker Compose smoke not yet executed for this step. Expected results:
-  - Built with `LLM_BENCHMARK_GIT_REVISION`: `git_commit` set,
-    `git_dirty: null`, `git_commit_source: env`.
-  - Built without it: all three fields null.
+- Full forced-offline regression with `LLM_BENCHMARK_MCP_PYTHON` set (MCP
+  stdio tests included): **3873 passed, 5 skipped**. All five skips are
+  `tests/test_postgresql.py` (`LLM_BENCHMARK_TEST_POSTGRES_URL` not set).
+- Docker Compose smoke (2026-12-02):
+  - Before the build, `git status --porcelain --untracked-files=no` was empty.
+    The images were built with `LLM_BENCHMARK_GIT_REVISION` set to HEAD
+    (`a84790f5e720fa5c126cea62f079ff0c0cab13b5`); the variable was unset
+    afterwards.
+  - A RAG API run (model 15, dataset 11, `bm25`, `k=2`) completed.
+    `/app/outputs/api/rag/<run_id>/environment.json` recorded
+    `git_commit = a84790f5e720…` (same as HEAD), `git_commit_source: env`,
+    `git_dirty: null`.
+  - A build without the variable was not run in Docker; the all-null case
+    (`git_commit`, `git_dirty`, `git_commit_source`) is covered by unit tests.
 - No real-model requests were made for this step.
 
 ## Unified trace checkpoint (2026-11-28)

@@ -4,12 +4,17 @@ This is the repository copy of the working plan. It tracks which parts of the
 long-term "LLM evaluation platform" goal are implemented, the order of the
 remaining steps, and the branch/PR rules every step follows.
 
+Scope (narrowed 2026-12-09): the project finishes by **showing harness
+evaluation through a quality results UI** and releasing `v1.0.0`. Production
+hardening (the former S3), agentic RAG and the corpus/chunking redesign move to
+[Future work](#future-work) with their reasons.
+
 Levels:
 
 - **S1 — MCQ backend.** Done.
-- **S2 — Agentic Evaluation POC.** Current target, released as `v0.3.0`.
-- **S3 — Production-oriented** (worker reliability, security, vLLM). Released
-  as `v1.0.0`.
+- **S2 — Harness evaluation + results UI.** Current and final target, released
+  as `v1.0.0` (the separate `v0.3.0` milestone is dropped).
+- **S3 — Production-oriented.** Not scheduled; see [Future work](#future-work).
 
 Releases so far: `v0.2.0` (RAG evaluation through the API and worker).
 
@@ -19,19 +24,23 @@ Releases so far: `v0.2.0` (RAG evaluation through the API and worker).
 |---|---|---|
 | 0 Baseline | Done | Offline suite, PostgreSQL and Docker smoke recorded in [Validation](validation.md) |
 | 1 Task adapter | Done | `task_adapters.py` (`MultipleChoiceTaskAdapter`) |
-| 2 Execution trace | Done (step 2.1) | Shared trace schema v2 in `trace.py` with event-specific, family-bound payloads; MCQ, RAG and tool runs write it; RAG/tool stream through `JsonlTraceRecorder` with terminal `trace_status`; tool `loop_latency_ms` and artifact schema 3; golden traces and field-driven redaction tests ([Validation](validation.md#unified-trace-checkpoint-2026-11-28)). No trace API or DB storage yet (step 2.5) |
+| 2 Execution trace | Done (step 2.1) | Shared trace schema v2 in `trace.py` with event-specific, family-bound payloads; MCQ, RAG and tool runs write it; RAG/tool stream through `JsonlTraceRecorder` with terminal `trace_status`; tool `loop_latency_ms` and artifact schema 3; golden traces and field-driven redaction tests ([Validation](validation.md#unified-trace-checkpoint-2026-11-28)). Trace API is step 2 (`feature/api-for-ui`); traces stay out of the DB |
 | 3 Tool runtime | Done | `tool_use/runtime.py`, `builtin_tools.py` |
 | 4 Tool-call normalization | Done | `tool_use/calling.py`, `generate_tool_turn()` |
 | 5 Bounded loop | Done | `tool_use/loop.py` |
 | 6 Tool/trajectory evaluation | Done | `tool_use/evaluation.py`: `tool_necessity`, multiple accepted trajectories, single-label error taxonomy, explicit denominators (`tool-trajectory-v1`); real-model smoke in [Validation](validation.md#real-model-trajectory-smoke-2026-11-26) |
-| 7 MCP client | Done | `mcp_integration/` (stdio, separate venv) |
-| 8 Retrieval | Partial | keyword/BM25/dense/hybrid + SciFact; project corpus is small |
-| 9 RAG generation | Partial | Deterministic metrics, prompt registry, constrained decoding; no judge |
-| 10 Agentic RAG | Missing | No `search_documents` tool |
-| 11 DB extension | Partial | `task_type`, `rag_case_results` |
-| 12 Agentic run API | Partial | RAG API only; no tool/agent API or trace endpoint |
-| 13–15, 17, 18 | Missing | Worker reliability, security, vLLM, UI, release |
-| 16 Comparison API | Missing | MCQ service exists without a route; RAG comparison is script-only |
+| 7 MCP client | Done | `mcp_integration/` (stdio, separate venv); CLI only, stays disabled over the API |
+| 8 Retrieval | Done for scope | keyword/BM25/dense/hybrid + SciFact; chunking policy and span-based gold moved to future work |
+| 9 RAG generation | In progress (step 1) | Deterministic metrics, prompt registry, constrained decoding; `scenario_type` and per-type summary in `feature/rag-scenarios-lite`; no judge (future work) |
+| 10 Agentic RAG | Deferred | Future work |
+| 11 DB extension | Partial (step 2) | `task_type`, `rag_case_results`; `tool_use` task type and its result storage in `feature/api-for-ui` |
+| 12 Run API | Partial (step 2) | MCQ and RAG runs; `tool_use` (builtin toolset, MCP disabled) in `feature/api-for-ui`; `agentic_rag` deferred |
+| 13 Worker reliability | Deferred | Future work (S3) |
+| 14 Security | Deferred | Future work (S3); UI is local-only: API and UI bound to `127.0.0.1`, CORS limited to the local UI origin |
+| 15 vLLM | Deferred | Future work (S3) |
+| 16 Comparison API | Planned (step 2) | MCQ service exists without a route; RAG comparison is script-only |
+| 17 Results UI | Planned (step 3) | `feature/results-ui` |
+| 18 Release | Planned (step 4) | `release/v1.0.0` |
 
 ## Workflow
 
@@ -61,8 +70,8 @@ Releases so far: `v0.2.0` (RAG evaluation through the API and worker).
 5. **After merge:** `git switch main && git pull`, delete the local branch with
    `git branch -D` (squash makes `-d` refuse), start the next branch from the
    updated `main`.
-6. **Tags:** annotated tags plus a GitHub Release at milestones: `v0.2.0`,
-   `v0.3.0`, `v1.0.0`.
+6. **Tags:** annotated tags plus a GitHub Release at milestones: `v0.2.0` and
+   `v1.0.0`.
 7. **Size:** a PR is roughly one to two weeks of work; split larger phases.
 
 ### PR checklist
@@ -96,23 +105,117 @@ PostgreSQL tests and Docker smoke recorded, PR squash-merged, tag `v0.2.0`.
 - After merge: enable branch protection on `main` with the CI status check
   required.
 
-### S2 — Agentic Evaluation POC
+### S2 — completed steps
 
 | # | Branch | Phase | Scope |
 |---|---|---|---|
-| 2.1 | `feature/unified-trace` | 2 | Event types `retrieval_query`, `retrieval_result`, `tool_call`, `tool_result`, `final_answer`; RAG runs write `trace.jsonl`; tool-run traces move to the shared schema (existing fields kept); secret/path tests |
-| 2.2 | `feature/trajectory-evaluation` | 6 | `tool_necessity` (no-tool scenarios), multiple accepted trajectories, error taxonomy (`wrong_tool`, `missing_tool_call`, `unnecessary_tool_call`, `invalid_arguments`, …), explicit denominators; evaluator version bump |
-| 2.3 | `feature/rag-corpus-v2` | 8–9 | 20–50 document project corpus, 20–30 questions across the seven scenario types, versioned chunking policy; real-model baseline in `validation.md`; no judge |
-| 2.4 | `feature/agentic-rag` | 10 | Read-only `search_documents` tool wrapping a retriever; search + calculator scenarios; separate retrieval, tool-sequence, citation, and final-answer metrics through the bounded loop |
-| 2.5 | `feature/evaluation-runs-api` | 11–12 | `task_type` `tool_use` and `agentic_rag` reusing the resolver/preflight/dispatcher pattern; server-controlled builtin toolsets (MCP disabled over the API); `GET /runs/{id}/trace` reads the artifact (traces stay out of the DB); migration + PostgreSQL test |
-| 2.6 | `feature/comparison-api` | 16 | Routes for MCQ `comparison.py` and `rag/comparison.py`; tool/agentic comparison |
-| 2.7 | `feature/results-ui` | 17 | Read-only UI: run list, run detail, case detail, trace timeline, comparison |
-| 2.8 | `release/v0.3.0` | 18 (partial) | Methodology, metrics glossary, demo script, known limitations; tag `v0.3.0` |
+| 2.1 | `feature/unified-trace` | 2 | Done. Shared trace schema v2 across MCQ, RAG and tool runs; secret/path tests |
+| 2.2 | `feature/trajectory-evaluation` | 6 | Done. `tool_necessity`, multiple accepted trajectories, error taxonomy, explicit denominators (`tool-trajectory-v1`) |
 
-Optional after 2.3: `feature/rag-judge` — versioned judge (model/prompt/version
-recorded), groundedness as a separately flagged metric.
+### Remaining steps to `v1.0.0`
 
-Future work noted during 2.1 (not yet scheduled):
+Each step is one branch; step 2 is split into two or three small PRs.
+
+#### Step 1 — `feature/rag-scenarios-lite` (phase 9)
+
+- The v1 RAG suite format is kept; a `scenario_type` field is added with eight
+  values: `single_hop`, `multi_hop`, `numeric`, `conflict_temporal`,
+  `distractor`, `injection`, `unanswerable_near_miss`,
+  `unanswerable_out_of_scope`. Like gold answers, it never reaches the
+  generation request.
+- Summary gains a per-`scenario_type` breakdown (each metric with its own
+  denominator, no composite); identity/evaluator versions bumped with tests and
+  the `docs/rag.md` identity table.
+- New fictional suite of roughly 16–20 questions covering all eight types.
+- LM Studio baseline recorded in [Validation](validation.md) (needs the
+  maintainer's running endpoint).
+
+#### Step 2 — `feature/api-for-ui` (phases 2, 11, 12, 16; 2–3 small PRs)
+
+Driven by the [API gap analysis](#api-gap-analysis) below. Suggested split:
+
+1. **Read API:** run list with filters and pagination; run detail with
+   summary, environment and identity; `GET /runs/{id}/trace` read from the
+   artifact (legacy v1 traces answer "unsupported trace schema version"); CORS
+   for the local UI origin only.
+2. **`tool_use` task type:** API/worker execution with a server-controlled
+   builtin toolset (MCP stays disabled over the API), resolver/preflight/
+   dispatcher pattern, migration + PostgreSQL test, results route.
+3. **Comparison routes:** MCQ (`comparison.py`) and RAG (`rag/comparison.py`).
+
+#### Step 3 — `feature/results-ui` (phase 17)
+
+- React + Vite + TypeScript, Tailwind + shadcn/ui, TanStack Query, Recharts;
+  API types generated from `/openapi.json` with `openapi-typescript`.
+- Screens: run list; run detail (separate metric cards, **no composite score**;
+  `scenario_type` and error-taxonomy breakdowns; `git_commit`/fingerprint);
+  case detail; trace timeline; comparison; optional new-run form.
+- `ui` service in Docker Compose, published on `127.0.0.1` only.
+
+#### Step 4 — `release/v1.0.0` (phase 18)
+
+- Seed script that produces demo data (synthetic/mock runs labelled as
+  pipeline validation, not model quality).
+- README rewritten; methodology, metrics glossary, known limitations,
+  screenshots.
+- `pyproject` version bump; annotated tag `v1.0.0` and GitHub Release.
+
+## API gap analysis
+
+Snapshot of `src/llm_benchmark/api/` on 2026-12-09, against the UI screens of
+step 3. All routes are under `/api/v1`.
+
+### Existing endpoints
+
+| Area | Endpoints | Notes |
+|---|---|---|
+| Endpoints | `POST/GET /endpoints`, `GET/PATCH/DELETE /endpoints/{id}` | Registry CRUD |
+| Models | `POST/GET /models`, `GET/PATCH/DELETE /models/{id}` | Registry CRUD |
+| Datasets | `POST/GET /datasets`, `GET/PATCH/DELETE /datasets/{id}`, `POST /datasets/upload` | Content-addressed upload |
+| MCQ runs | `POST /runs`, `GET /runs`, `GET /runs/{id}`, `GET /runs/{id}/results` | `results` returns 409 for RAG runs |
+| RAG runs | `POST /rag-runs`, `GET /rag-runs/{id}/results` | Run itself is read via `/runs/{id}` |
+| Other | `/docs`, `/openapi.json` (FastAPI) | No CORS middleware, no health route |
+
+### Gaps per UI screen
+
+| Screen | Missing | Planned fix (step 2 PR) |
+|---|---|---|
+| Run list | `GET /runs` returns every run unfiltered and unpaginated, with full `summary` per row; no filter by `task_type`, `status`, `model_id`, `dataset_id`, `experiment_name`; no sort or total count | Compact list item + `limit`/`offset` (or cursor), filters, `total` (PR 1) |
+| Run detail | `RunResponse` hides `resolved_config_json` (needs a safe view without URLs/paths), environment (`environment.json`: `git_commit`, `git_dirty`, packages) and identity (RAG manifest hashes + `run_fingerprint`; MCQ has only `config_hash`); `summary` is an untyped `dict`, so generated TS types are `any`; `task_type` literal lacks `tool_use` | Detail schema with safe config, environment and identity read from the run's artifacts (path containment checked); typed per-family summary models (PR 1) |
+| Case detail | No single-case route; MCQ and RAG results are separate unpaginated lists with different shapes; RAG rows lack `scenario_type` (step 1) | Add `scenario_type` to RAG results; optional `status`/`failure_code`/`scenario_type` filters; per-case detail can stay client-side because API runs are capped at 100 samples (PR 1) |
+| Trace timeline | No endpoint; `trace.jsonl` exists only in the artifact directory | `GET /runs/{id}/trace` (optionally `?case_id=`) streams validated v2 events; 404 when absent; explicit "unsupported trace schema version" for legacy v1 (PR 1) |
+| Tool runs | No `tool_use` task type, executor, results storage or routes; tool suites are CLI-only | Task type + migration, builtin toolset only, results route (PR 2) |
+| Comparison | `BenchmarkComparisonService` (MCQ) has no route; RAG comparison is `scripts/compare_rag_runs` only; no tool comparison | `GET /comparisons/mcq?baseline=&candidate=` and RAG equivalent reusing the existing services (PR 3); tool comparison is optional |
+| New-run form (optional) | `POST /runs` and `POST /rag-runs` exist, but no catalog of allowed options (prompt versions, retrievers, embedding profiles, guardrail limits) | Small read-only options endpoint if the form is built |
+| All screens | Browser access blocked without CORS | CORS for the configured local UI origin only (PR 1) |
+
+## Future work
+
+Moved out of scope on 2026-12-09 so the project can finish with the harness
+evaluation UI. Each item is a candidate for a later branch.
+
+- **Chunking policy + span-based gold** (with the `evidence_coverage` and
+  `evidence_recall@K` design). Changes corpus identity, retrieval gold and
+  evaluation together; it needs its own design pass, and the scenario-type
+  breakdown already shows the harness behaviour the UI needs.
+- **Agentic RAG** (`search_documents` tool, `agentic_rag` task type). Builds on
+  tool use, retrieval and the trace API; it is a new evaluation family rather
+  than a gap in the existing ones.
+- **Run-family protocol refactor** (one execution/persistence protocol for MCQ,
+  RAG and tool runs). Valuable for maintenance but invisible in the UI and risky
+  across all four families; the API layer adapts the families instead.
+- **LLM judge** (versioned judge model/prompt, groundedness as a separately
+  flagged metric). Adds a model dependency and calibration work; deterministic
+  metrics are enough to demonstrate the harness.
+- **vLLM runtime validation.** Needs a GPU; LM Studio and the OpenAI-compatible
+  provider already cover local real-model runs.
+- **S3 production hardening.** Worker lease → heartbeat → stale recovery →
+  cancellation → resume → retry policy → concurrency limits; authn/authz,
+  endpoint allowlist (SSRF), tool risk policy, rate limits and audit. Required
+  before any non-local deployment; `v1.0.0` documents the UI/API as local-only
+  in its known limitations.
+
+### Smaller follow-ups noted during 2.1 (not scheduled)
 
 - Content-addressed dataset upload: re-uploading identical content returns 409
   without the existing record's ID, so repeat smokes must look it up. Consider
@@ -124,17 +227,3 @@ Future work noted during 2.1 (not yet scheduled):
 - MCQ providers accept negative reported token counts without a sign check
   (see the data-quality note in [Validation](validation.md#unified-trace-checkpoint-2026-11-28)).
 - A summary-level `loop_latency_ms` aggregate for tool runs.
-
-### S3 — Production-oriented
-
-Each item is its own branch/PR:
-
-- Worker reliability (phase 13): `feature/worker-lease` →
-  `feature/worker-heartbeat` → `feature/stale-recovery` →
-  `feature/run-cancellation` → `feature/run-resume` → `feature/retry-policy` →
-  `feature/concurrency-limits`.
-- Security (phase 14): `feature/authn-authz`, `feature/endpoint-allowlist`
-  (SSRF), `feature/tool-risk-policy`, `feature/rate-limits-audit`. Must land
-  before any UI is exposed.
-- vLLM (phase 15, if a GPU is available): `feature/vllm-runtime-validation`.
-- Release (phase 18): `release/v1.0.0` with the full gate; tag `v1.0.0`.

@@ -99,10 +99,12 @@ def test_completed_case_row():
     row = serialize_rag_case(
         case("completed"),
         run_id="run",
+        scenario_type="numeric",
         retrieval_latency_ms=1.5,
         generation_latency_ms=20.0,
     )
-    assert row["schema_version"] == 1
+    assert row["schema_version"] == 2
+    assert row["scenario_type"] == "numeric"
     assert row["status"] == "completed"
     assert row["failure_code"] is None
     assert row["retrieved_chunk_ids"] == ["refund", "other"]
@@ -122,8 +124,13 @@ def test_completed_case_row():
 @pytest.mark.parametrize("status", ["invalid_response", "incomplete_response"])
 def test_unsuccessful_rows_keep_raw_response_without_evaluation(status):
     row = serialize_rag_case(
-        case(status), run_id="run", retrieval_latency_ms=None, generation_latency_ms=None
+        case(status),
+        run_id="run",
+        scenario_type=None,
+        retrieval_latency_ms=None,
+        generation_latency_ms=None,
     )
+    assert row["scenario_type"] is None
     assert row["status"] == status
     assert row["failure_code"] == (
         "invalid_json" if status == "invalid_response" else None
@@ -137,6 +144,7 @@ def test_provider_failure_row_has_no_response():
     row = serialize_rag_case(
         case("provider_failed"),
         run_id="run",
+        scenario_type=None,
         retrieval_latency_ms=None,
         generation_latency_ms=3.0,
     )
@@ -152,7 +160,11 @@ def test_provider_failure_row_has_no_response():
 )
 def test_rows_are_strict_json_without_context_text(status):
     row = serialize_rag_case(
-        case(status), run_id="run", retrieval_latency_ms=1.0, generation_latency_ms=1.0
+        case(status),
+        run_id="run",
+        scenario_type=None,
+        retrieval_latency_ms=1.0,
+        generation_latency_ms=1.0,
     )
     encoded = json.dumps(row, allow_nan=False)
     assert REFUND.text not in encoded

@@ -7,6 +7,9 @@ from pathlib import Path
 
 from .suite import RagSuiteCase
 
+# Row version 2 adds scenario_type (null for unlabelled suites).
+RESULT_SCHEMA_VERSION = 2
+
 
 def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
@@ -43,6 +46,7 @@ def serialize_rag_case(
     case: RagSuiteCase,
     *,
     run_id: str,
+    scenario_type: str | None,
     retrieval_latency_ms: float | None,
     generation_latency_ms: float | None,
 ) -> dict[str, object]:
@@ -51,9 +55,10 @@ def serialize_rag_case(
     answer = result.answer
 
     return {
-        "schema_version": 1,
+        "schema_version": RESULT_SCHEMA_VERSION,
         "run_id": run_id,
         "query_id": result.query_id,
+        "scenario_type": scenario_type,
         "status": result.status,
         "failure_code": result.failure_code,
         "retrieved_chunk_ids": list(case.ranking.chunk_ids),

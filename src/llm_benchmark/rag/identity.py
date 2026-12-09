@@ -23,20 +23,24 @@ def corpus_fingerprint(chunks: tuple[Chunk, ...]) -> str:
     )
 
 
+def _scenario_identity(scenario: RagScenario) -> dict[str, object]:
+    item: dict[str, object] = {
+        "query_id": scenario.query.query_id,
+        "text": scenario.query.text,
+        "answerable": scenario.answerable,
+        "reference_answers": list(scenario.reference_answers),
+        "relevant_chunk_ids": sorted(scenario.relevant_chunk_ids),
+    }
+    # Added only when labelled, so suites without scenario types keep the
+    # suite_hash (and run_fingerprint) they had before the field existed.
+    if scenario.scenario_type is not None:
+        item["scenario_type"] = scenario.scenario_type
+    return item
+
+
 def suite_fingerprint(scenarios: tuple[RagScenario, ...]) -> str:
-    """Hash ordered scenarios, including references and gold evidence IDs."""
-    return fingerprint(
-        [
-            {
-                "query_id": scenario.query.query_id,
-                "text": scenario.query.text,
-                "answerable": scenario.answerable,
-                "reference_answers": list(scenario.reference_answers),
-                "relevant_chunk_ids": sorted(scenario.relevant_chunk_ids),
-            }
-            for scenario in scenarios
-        ]
-    )
+    """Hash ordered scenarios, including references, gold evidence IDs and types."""
+    return fingerprint([_scenario_identity(scenario) for scenario in scenarios])
 
 
 def build_rag_run_identity(

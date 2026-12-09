@@ -2,8 +2,12 @@
 
 from collections import Counter
 
-from .models import RagScenario
+from .models import SCENARIO_TYPES, UNTYPED_LABEL, RagScenario
 from .suite import RagSuiteCase
+
+# Version 2 adds summary_schema_version and by_scenario_type; summaries
+# without the field are version 1.
+SUMMARY_SCHEMA_VERSION = 2
 
 STATUSES = (
     "completed",
@@ -62,7 +66,77 @@ def summarize_rag(
         raise ValueError("Cases must cover exactly the supplied scenarios.")
 
     by_id = {item.result.query_id: item for item in cases}
+    pairs = [(scenario, by_id[scenario.query.query_id]) for scenario in scenarios]
 
+    for scenario, case in pairs:
+        _validate_case(scenario, case)
+
+    groups: dict[str, list[tuple[RagScenario, RagSuiteCase]]] = {}
+    for scenario, case in pairs:
+        label = scenario.scenario_type or UNTYPED_LABEL
+        groups.setdefault(label, []).append((scenario, case))
+
+    order = (*SCENARIO_TYPES, UNTYPED_LABEL)
+
+    return {
+        "summary_schema_version": SUMMARY_SCHEMA_VERSION,
+        **_aggregate(pairs),
+        # Same metrics per scenario type, each with its own denominators;
+        # only types present in the suite appear, unlabelled cases as "untyped".
+        "by_scenario_type": {
+            label: _aggregate(groups[label]) for label in order if label in groups
+        },
+    }
+
+
+def _validate_case(scenario: RagScenario, case: RagSuiteCase) -> None:
+    query_id = scenario.query.query_id
+    result = case.result
+
+    if case.ranking.query_id != query_id or case.context.query_id != query_id:
+        raise ValueError("Ranking, context and result IDs must match.")
+
+    if result.status not in STATUSES:
+        raise ValueError("Unknown case status.")
+
+    if result.status == "completed":
+        if (
+            result.answer is None
+            or result.evaluation is None
+            or result.response is None
+        ):
+            raise ValueError("Completed cases require answer and evaluation.")
+
+        if result.evaluation.query_id != query_id:
+            raise ValueError("Evaluation query id must match.")
+
+        if result.response.finish_reason != "stop":
+            raise ValueError("Completed cases must finish with stop.")
+    else:
+        if result.answer is not None or result.evaluation is not None:
+            raise ValueError("Unsuccessful cases must not have evaluation.")
+
+        if result.status == "provider_failed":
+            if result.response is not None:
+                raise ValueError("Provider failure must not have a response.")
+        elif result.response is None:
+            raise ValueError("Invalid/Incomplete cases require a response.")
+        elif result.status == "invalid_response":
+            if result.response.finish_reason != "stop":
+                raise ValueError("Invalid responses must finish with stop.")
+        elif result.response.finish_reason == "stop":
+            raise ValueError("Incomplete responses must not finish with stop.")
+
+    if result.status == "invalid_response":
+        if result.failure_code is None:
+            raise ValueError("Invalid responses require a failure code.")
+    elif result.failure_code is not None:
+        raise ValueError("Only invalid responses may have a failure code.")
+
+
+def _aggregate(
+    pairs: list[tuple[RagScenario, RagSuiteCase]],
+) -> dict[str, object]:
     counts = Counter({status: 0 for status in STATUSES})
     answerable_count = 0
     unanswerable_count = 0
@@ -78,51 +152,11 @@ def summarize_rag(
     input_tokens: list[int] = []
     output_tokens: list[int] = []
 
-    for scenario in scenarios:
-        query_id = scenario.query.query_id
-        case = by_id[query_id]
+    for scenario, case in pairs:
         result = case.result
 
-        if case.ranking.query_id != query_id or case.context.query_id != query_id:
-            raise ValueError("Ranking, context and result IDs must match.")
-
-        if result.status not in STATUSES:
-            raise ValueError("Unknown case status.")
-
-        if result.status == "completed":
-            if (
-                result.answer is None
-                or result.evaluation is None
-                or result.response is None
-            ):
-                raise ValueError("Completed cases require answer and evaluation.")
-
-            if result.evaluation.query_id != query_id:
-                raise ValueError("Evaluation query id must match.")
-
-            if result.response.finish_reason != "stop":
-                raise ValueError("Completed cases must finish with stop.")
-        else:
-            if result.answer is not None or result.evaluation is not None:
-                raise ValueError("Unsuccessful cases must not have evaluation.")
-
-            if result.status == "provider_failed":
-                if result.response is not None:
-                    raise ValueError("Provider failure must not have a response.")
-            elif result.response is None:
-                raise ValueError("Invalid/Incomplete cases require a response.")
-            elif result.status == "invalid_response":
-                if result.response.finish_reason != "stop":
-                    raise ValueError("Invalid responses must finish with stop.")
-            elif result.response.finish_reason == "stop":
-                raise ValueError("Incomplete responses must not finish with stop.")
-
         if result.status == "invalid_response":
-            if result.failure_code is None:
-                raise ValueError("Invalid responses require a failure code.")
             failure_codes[result.failure_code] += 1
-        elif result.failure_code is not None:
-            raise ValueError("Only invalid responses may have a failure code.")
 
         counts[result.status] += 1
 
@@ -162,7 +196,7 @@ def summarize_rag(
             if result.response.output_tokens is not None:
                 output_tokens.append(result.response.output_tokens)
 
-    total = len(scenarios)
+    total = len(pairs)
 
     return {
         "case_count": total,

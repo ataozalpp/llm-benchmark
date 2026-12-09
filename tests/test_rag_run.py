@@ -861,3 +861,77 @@ def test_real_environment_snapshot_has_origin_keys(tmp_path):
     run_dir, _ = run(tmp_path)
     environment = read_json(run_dir / "environment.json")
     assert {"git_commit", "git_dirty", "git_commit_source"} <= environment.keys()
+
+
+def write_typed_suite(tmp_path) -> Path:
+    payload = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    for scenario in payload["scenarios"]:
+        scenario["scenario_type"] = (
+            "single_hop"
+            if scenario.get("answerable", True)
+            else "unanswerable_out_of_scope"
+        )
+    path = tmp_path / "typed-source.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def test_unlabelled_run_writes_v2_artifacts_with_untyped_breakdown(tmp_path):
+    run_dir, summary = run(tmp_path)
+    manifest = read_json(run_dir / "manifest.json")
+    rows = read_jsonl(run_dir / "results.jsonl")
+
+    assert manifest["artifact_schema_version"] == 2
+    assert {row["schema_version"] for row in rows} == {2}
+    assert {row["scenario_type"] for row in rows} == {None}
+    assert summary["summary_schema_version"] == 2
+    assert list(summary["by_scenario_type"]) == ["untyped"]
+    assert summary["by_scenario_type"]["untyped"]["case_count"] == 5
+
+
+def test_labelled_run_records_types_in_rows_and_summary(tmp_path):
+    suite = write_typed_suite(tmp_path)
+    run_dir, summary = run(tmp_path / "typed", suite=suite)
+    rows = read_jsonl(run_dir / "results.jsonl")
+    plain = read_json(run(tmp_path / "plain")[0] / "manifest.json")
+    typed = read_json(run_dir / "manifest.json")
+
+    assert [row["scenario_type"] for row in rows] == [
+        "single_hop",
+        "single_hop",
+        "single_hop",
+        "single_hop",
+        "unanswerable_out_of_scope",
+    ]
+    groups = summary["by_scenario_type"]
+    assert list(groups) == ["single_hop", "unanswerable_out_of_scope"]
+    assert groups["single_hop"]["answer_exact_match"]["denominator"] == 4
+    assert groups["unanswerable_out_of_scope"]["unanswerable_abstention"][
+        "denominator"
+    ] == 1
+    # Labels change the suite hash only; everything else is shared.
+    identity_keys = {
+        "corpus_hash",
+        "retriever_profile_hash",
+        "context_policy_version",
+        "prompt_version",
+        "generation_config_hash",
+        "evaluation_config_hash",
+        "evaluator_version",
+    }
+    assert {key: typed[key] for key in identity_keys} == {
+        key: plain[key] for key in identity_keys
+    }
+    assert typed["suite_hash"] != plain["suite_hash"]
+
+
+def test_mixed_labels_are_rejected_before_output(tmp_path):
+    payload = json.loads(write_typed_suite(tmp_path).read_text(encoding="utf-8"))
+    del payload["scenarios"][0]["scenario_type"]
+    mixed = tmp_path / "mixed.json"
+    mixed.write_text(json.dumps(payload), encoding="utf-8")
+    config = write_config(tmp_path / "mixed", suite=mixed)
+    with pytest.raises(SystemExit) as raised:
+        main(["rag-run", "--config", str(config)])
+    assert raised.value.code == 2
+    assert not (tmp_path / "mixed" / "runs").exists()

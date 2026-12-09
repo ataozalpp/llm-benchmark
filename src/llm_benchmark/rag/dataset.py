@@ -3,12 +3,13 @@
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, StrictInt, field_validator
 
 from ..retrieval.dataset import _Chunk, _Record, _reject_constant, _unique_object
 from ..retrieval.models import Chunk, RetrievalQuery
-from .models import RagScenario
+from .models import SCENARIO_TYPES, RagScenario
 
 MAX_DATASET_BYTES = 32 * 1024 * 1024
 
@@ -19,6 +20,7 @@ class _RagScenario(_Record):
     answerable: bool = True
     reference_answers: list[str] = Field(default_factory=list)
     relevant_chunk_ids: list[str] = Field(default_factory=list)
+    scenario_type: Literal[SCENARIO_TYPES] | None = None
 
     @field_validator("reference_answers", "relevant_chunk_ids")
     @classmethod
@@ -73,6 +75,7 @@ def load_rag_dataset(path: Path) -> RagDataset:
                 reference_answers=tuple(item.reference_answers),
                 relevant_chunk_ids=frozenset(item.relevant_chunk_ids),
                 answerable=item.answerable,
+                scenario_type=item.scenario_type,
             )
             for item in data.scenarios
         )
@@ -86,6 +89,12 @@ def load_rag_dataset(path: Path) -> RagDataset:
 
         if any(not item.relevant_chunk_ids <= corpus_ids for item in scenarios):
             raise ValueError("Unknown gold IDs.")
+
+        # All or nothing: a partly labelled suite would make the per-type
+        # breakdown silently incomplete.
+        typed = {item.scenario_type is not None for item in scenarios}
+        if len(typed) != 1:
+            raise ValueError("Scenario types must be set on all scenarios or none.")
 
         return RagDataset(data.suite_id, chunks, scenarios)
 

@@ -128,3 +128,47 @@ def test_report_is_written_once(make_run, tmp_path):
     assert json.loads(output.read_text(encoding="utf-8"))["schema_version"] == 1
     with pytest.raises(FileExistsError):
         write_review(output, report)
+
+
+def downgrade_to_v1(run_dir: Path) -> None:
+    """Rewrite a run's artifacts in the version 1 layout (pre scenario_type)."""
+    manifest_path = run_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["artifact_schema_version"] = 1
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    results_path = run_dir / "results.jsonl"
+    rows = [
+        json.loads(line)
+        for line in results_path.read_text(encoding="utf-8").splitlines()
+    ]
+    for row in rows:
+        row["schema_version"] = 1
+        del row["scenario_type"]
+    results_path.write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+
+    summary_path = run_dir / "summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    del summary["summary_schema_version"], summary["by_scenario_type"]
+    summary_path.write_text(json.dumps(summary), encoding="utf-8")
+
+
+def test_version_1_and_version_2_runs_compare(make_run):
+    baseline, candidate = make_run(), make_run()
+    downgrade_to_v1(baseline)
+    report = compare_runs(make_run.suite_path, baseline, candidate)
+    assert report["varied_fields"] == []
+    assert report["answer_exact_match"]["delta"] == 0
+
+
+@pytest.mark.parametrize("version", [0, 3, "2", None])
+def test_unknown_artifact_schema_version_is_rejected(make_run, version):
+    baseline, candidate = make_run(), make_run()
+    manifest_path = baseline / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["artifact_schema_version"] = version
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported RAG manifest"):
+        compare_runs(make_run.suite_path, baseline, candidate)

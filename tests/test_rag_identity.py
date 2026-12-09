@@ -115,3 +115,32 @@ def test_example_suite_identity_is_pinned(name):
     suite_hash, run_fingerprint = PINNED_IDENTITIES[name]
     assert result["suite_hash"] == suite_hash
     assert result["run_fingerprint"] == run_fingerprint
+
+
+def label(scenarios, scenario_type=None):
+    return tuple(
+        replace(
+            item,
+            scenario_type=scenario_type
+            or ("single_hop" if item.answerable else "unanswerable_out_of_scope"),
+        )
+        for item in scenarios
+    )
+
+
+def test_absent_scenario_type_keeps_suite_hash():
+    unlabelled = tuple(replace(item, scenario_type=None) for item in DATASET.scenarios)
+    assert suite_fingerprint(unlabelled) == suite_fingerprint(DATASET.scenarios)
+
+
+def test_scenario_types_change_only_suite_hash_and_fingerprint():
+    base = identity()
+    typed = identity(scenarios=label(DATASET.scenarios))
+    changed = {key for key in base if base[key] != typed[key]}
+    assert changed == {"suite_hash", "run_fingerprint"}
+
+
+def test_changing_a_scenario_type_changes_suite_hash():
+    typed = label(DATASET.scenarios)
+    relabelled = (replace(typed[0], scenario_type="numeric"),) + typed[1:]
+    assert suite_fingerprint(relabelled) != suite_fingerprint(typed)

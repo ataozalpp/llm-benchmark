@@ -44,13 +44,21 @@ SUMMARY_FIELDS = (
 )
 
 
+# Version 2 only adds scenario_type to rows and by_scenario_type to the summary;
+# the fields compared here are identical in both versions.
+SUPPORTED_SCHEMA_VERSIONS = (1, 2)
+
+
 def read_rag_results(path: Path, run_id: str) -> list[dict[str, object]]:
     rows = []
     for line_number, line in enumerate(_read_text(path).splitlines(), start=1):
         row = _parse_json(line)
         if not isinstance(row, dict):
             raise ValueError(f"Result line {line_number} must be a JSON object.")
-        if type(row.get("schema_version")) is not int or row["schema_version"] != 1:
+        if (
+            type(row.get("schema_version")) is not int
+            or row["schema_version"] not in SUPPORTED_SCHEMA_VERSIONS
+        ):
             raise ValueError("Unsupported RAG result schema.")
         if row.get("run_id") != run_id:
             raise ValueError(f"Result line {line_number} belongs to another run.")
@@ -60,7 +68,8 @@ def read_rag_results(path: Path, run_id: str) -> list[dict[str, object]]:
 
 def load_run(run_dir: Path) -> tuple[dict, list[dict], dict]:
     manifest = read_json(run_dir / "manifest.json")
-    if manifest.get("artifact_schema_version") != 1:
+    version = manifest.get("artifact_schema_version")
+    if type(version) is not int or version not in SUPPORTED_SCHEMA_VERSIONS:
         raise ValueError(f"Unsupported RAG manifest in {run_dir.name}.")
     if manifest.get("status") != "completed":
         raise ValueError(f"Run {run_dir.name} is not completed.")

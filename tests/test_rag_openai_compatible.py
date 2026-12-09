@@ -343,3 +343,28 @@ def test_invalid_prompt_or_structured_output_is_rejected(overrides):
             transport=StubTransport(),
             **overrides,
         )
+
+
+def test_labels_and_gold_never_reach_the_http_payload():
+    scenario = RagScenario(
+        query=RetrievalQuery(query_id="q1", text="Refund period?"),
+        reference_answers=("goldanswersentinel",),
+        relevant_chunk_ids=frozenset({"refund"}),
+        scenario_type="conflict_temporal",
+    )
+    context = RagContext(
+        query_id="q1",
+        chunks=(Chunk(chunk_id="refund", document_id="policy", text="30 days."),),
+    )
+    transport = StubTransport(response=make_response())
+    run_rag_case(scenario=scenario, context=context, provider=make_provider(transport))
+    encoded = json.dumps(transport.calls[0]["payload"])
+    for forbidden in (
+        "scenario_type",
+        "conflict_temporal",
+        "goldanswersentinel",
+        "reference_answers",
+        "relevant_chunk_ids",
+        "answerable",
+    ):
+        assert forbidden not in encoded

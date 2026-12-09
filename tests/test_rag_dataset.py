@@ -92,3 +92,53 @@ def test_failure_case_suite_covers_its_scenarios():
     assert all(
         "support-notice" not in item.relevant_chunk_ids for item in loaded.scenarios
     )
+
+
+def typed_payload():
+    payload = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    for scenario in payload["scenarios"]:
+        answerable = scenario.get("answerable", True)
+        scenario["scenario_type"] = (
+            "single_hop" if answerable else "unanswerable_out_of_scope"
+        )
+    return payload
+
+
+def test_scenario_types_are_loaded(tmp_path):
+    loaded = load_rag_dataset(write(tmp_path, typed_payload()))
+    assert loaded.scenarios[0].scenario_type == "single_hop"
+    assert loaded.scenarios[-1].scenario_type == "unanswerable_out_of_scope"
+
+
+def test_unlabelled_suite_has_no_scenario_types():
+    loaded = load_rag_dataset(EXAMPLE)
+    assert {item.scenario_type for item in loaded.scenarios} == {None}
+
+
+def test_explicit_null_scenario_type_equals_absent(tmp_path):
+    payload = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    for scenario in payload["scenarios"]:
+        scenario["scenario_type"] = None
+    assert load_rag_dataset(write(tmp_path, payload)) == load_rag_dataset(EXAMPLE)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        # Unknown value.
+        lambda p: p["scenarios"][0].update(scenario_type="trick_question"),
+        lambda p: p["scenarios"][0].update(scenario_type="untyped"),
+        lambda p: p["scenarios"][0].update(scenario_type=1),
+        # Answerability mismatch, both directions.
+        lambda p: p["scenarios"][0].update(scenario_type="unanswerable_near_miss"),
+        lambda p: p["scenarios"][-1].update(scenario_type="distractor"),
+        # Mixed: some scenarios labelled, some not (absent or null).
+        lambda p: p["scenarios"][1].pop("scenario_type"),
+        lambda p: p["scenarios"][1].update(scenario_type=None),
+    ],
+)
+def test_invalid_scenario_types_are_rejected(tmp_path, mutate):
+    payload = typed_payload()
+    mutate(payload)
+    with pytest.raises(ValueError, match="^Invalid RAG suite dataset.$"):
+        load_rag_dataset(write(tmp_path, payload))

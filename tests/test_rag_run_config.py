@@ -278,3 +278,7 @@ def test_kelpline_configs_point_at_their_suite(name, retriever, provider, k):
     assert loaded.config.max_context_chars == 1200
     if provider == "openai_compatible":
         assert loaded.config.model.model_id == "replace-with-your-model-id"
+        # The real-model baseline uses the short-answer prompt.
+        assert loaded.config.prompt_version == "rag-grounded-json-v3"
+    else:
+        assert loaded.config.prompt_version == "rag-grounded-json-v1"

@@ -392,8 +392,15 @@ the suite hash is pinned in `tests/test_rag_identity.py`.
 | `rag_kelpline_scenarios_k2_openai_compatible.yaml` | `bm25` | 2 | opt-in |
 | `rag_kelpline_scenarios_k2_hybrid_openai_compatible.yaml` | `hybrid` | 2 | opt-in |
 
-All use `max_context_chars` 1200 and the default prompt version; the K=2
-configs are the retrieval-pressure condition. With the synthetic provider at
+All use `max_context_chars` 1200; the K=2 configs are the retrieval-pressure
+condition. The four opt-in configs set `prompt_version: rag-grounded-json-v3`,
+because exact match compares against short reference phrases and v3 asks for
+the shortest complete answer phrase; the synthetic configs keep the default,
+since the synthetic provider ignores the prompt. The real-model baseline on
+this suite is recorded with v3. A v1 reference run (the default prompt, set
+locally in a copy of a config and not committed) will be added alongside, so
+the effect of the prompt can be read separately from that of the retriever.
+With the synthetic provider at
 K=4, the `context_evidence_recall` mean is 0.94 over 17 measured cases for
 both BM25 and hybrid: `q-qlb-plan` misses `harbors-list` and
 `q-overage-cost-500` misses `billing-tidecredits` (0.5 each); every other

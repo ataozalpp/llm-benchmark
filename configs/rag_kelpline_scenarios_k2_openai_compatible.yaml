@@ -9,6 +9,7 @@ retriever: bm25
 k: 2
 max_context_chars: 1200
 provider: openai_compatible
+prompt_version: rag-grounded-json-v3
 model:
   provider: openai_compatible
   endpoint_alias: local-rag

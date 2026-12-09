@@ -131,6 +131,8 @@ Each step is one branch; step 2 is split into two or three small PRs.
   `artifact_schema_version` and the new `summary_schema_version` move to 2;
   `rag_case_results.scenario_type` added by migration `20261209_0003`.
 - New fictional suite of roughly 16–20 questions covering all eight types.
+  Stage B done: `kelpline-docs-scenarios-v1` (22 questions after adding two
+  computed numeric cases, 44 chunks) with K=4 and K=2 configs.
 - LM Studio baseline recorded in [Validation](validation.md) (needs the
   maintainer's running endpoint).
 

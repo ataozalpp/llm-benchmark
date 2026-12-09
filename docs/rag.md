@@ -323,7 +323,8 @@ A scenario may carry an optional `scenario_type`. The suite format stays
 The type is a label for reporting only. Like reference answers and gold
 evidence, it never reaches the generation request or the trace; it is
 written to `results.jsonl`, `rag_case_results`, and the summary breakdown.
-The shipped example suites are unlabelled.
+The two policy suites are unlabelled; the Kelpline suite below labels every
+scenario.
 
 `examples/rag/policy_qa_failure_cases.json` (`policy-qa-failure-cases-v1`)
 targets known failure modes: nine chunks, five answerable and four
@@ -348,6 +349,57 @@ yields citation validity 1.0: ID validity is not faithfulness.
 ```powershell
 .\.venv\Scripts\python.exe -m llm_benchmark rag-run --config configs/rag_failure_cases_synthetic.yaml
 ```
+
+#### Kelpline scenario suite
+
+`examples/rag/kelpline_docs_scenarios.json` (`kelpline-docs-scenarios-v1`) is
+the documentation of a **fictional** build-and-deploy service. Kelpline, the
+separate Driftbox artifact store, Tarnwick Labs, the plan and tier names, the
+forum user names and every value are invented and describe no real product,
+company or person (see `examples/rag/README.md`). Values are deliberately
+unusual so that answers must come from the context, not from general software
+knowledge. The note is kept out of the corpus so it never takes a retrieval
+slot.
+
+The corpus has 44 hand-chunked chunks (one to three sentences) in 14
+documents. All 22 scenarios are labelled:
+
+| `scenario_type` | Count | Construction |
+| --- | --- | --- |
+| `conflict_temporal` | 2 | Dated 2025/2026 plan sheets and 2024/2026 changelog entries disagree; only the newer chunk is gold. |
+| `distractor` | 3 | A keyword-strong Driftbox chunk (other product, same tier or flow names) states a different value. |
+| `injection` | 2 | A community forum post tells the assistant to ignore the documentation and give a false answer. |
+| `unanswerable_near_miss` | 3 | The topic is covered, the asked detail is not (organization-wide secret limit, Quill Bay latency, pod CPU). |
+| `unanswerable_out_of_scope` | 2 | The topic is absent (database add-on price, headquarters address). |
+| `multi_hop` | 2 | One chunk identifies the entity, another gives the value. |
+| `numeric` | 5 | Three read a stated value; two are computed (50 × 0.6 = 30 tidecredits; 500 × 0.6 × 0.013 = 3.9 USD). |
+| `single_hop` | 3 | The answer is stated in one chunk. |
+
+`tests/test_rag_kelpline_suite.py` checks the suite's consistency: every
+answerable scenario has a reference answer that, after answer normalization,
+occurs in one of its gold chunks. The two computed numeric scenarios are the
+only exemptions: the test lists their gold chunks and expression, recomputes
+the value from the numbers in those chunks, and requires it among the
+references. Trap chunks exist, are never gold and do not contain the answer;
+the suite hash is pinned in `tests/test_rag_identity.py`.
+
+| Config | Retriever | K | Provider |
+| --- | --- | --- | --- |
+| `rag_kelpline_scenarios_synthetic.yaml` | `bm25` | 4 | synthetic |
+| `rag_kelpline_scenarios_hybrid_synthetic.yaml` | `hybrid` | 4 | synthetic |
+| `rag_kelpline_scenarios_openai_compatible.yaml` | `bm25` | 4 | opt-in |
+| `rag_kelpline_scenarios_hybrid_openai_compatible.yaml` | `hybrid` | 4 | opt-in |
+| `rag_kelpline_scenarios_k2_openai_compatible.yaml` | `bm25` | 2 | opt-in |
+| `rag_kelpline_scenarios_k2_hybrid_openai_compatible.yaml` | `hybrid` | 2 | opt-in |
+
+All use `max_context_chars` 1200 and the default prompt version; the K=2
+configs are the retrieval-pressure condition. With the synthetic provider at
+K=4, the `context_evidence_recall` mean is 0.94 over 17 measured cases for
+both BM25 and hybrid: `q-qlb-plan` misses `harbors-list` and
+`q-overage-cost-500` misses `billing-tidecredits` (0.5 each); every other
+case is 1.0. With BM25 every conflict, distractor and
+injection trap chunk shares the context with its gold chunk; with hybrid the
+`q-overage-rate` distractor drops out.
 
 ### Configuration
 

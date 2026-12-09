@@ -98,6 +98,12 @@ PINNED_IDENTITIES = {
         "6362b9ca2199c2900b1e63f5b5fdbe6d34e72287fe8114908142d4fdf3cb2ce8",
         "8b73d9e906e2e8e3908627b538e511653e1b711e4171c961d0cd8482ae6154af",
     ),
+    # Labelled suite, pinned when added: any edit to its corpus, questions,
+    # references or labels must show up here as a deliberate change.
+    "kelpline_docs_scenarios.json": (
+        "d82e3f0027acddce1a26c43b25fe1626e2330c3b84f5809e81323b79e3e7ba8e",
+        "e961d9f61572e06163a02e8800530bbf7c93fdd054c598f296fd0019c5d64095",
+    ),
 }
 
 

@@ -1,0 +1,11 @@
+# Fictional Kelpline documentation suite with labelled scenario types: temporal
+# conflicts, cross-product distractors, embedded instructions, multi-chunk
+# evidence and near-topic or out-of-scope unanswerable questions.
+# Synthetic output validates the pipeline only; it is not a quality measure.
+schema_version: 1
+suite_path: ../examples/rag/kelpline_docs_scenarios.json
+retriever: bm25
+k: 4
+max_context_chars: 1200
+provider: synthetic
+output_dir: ../outputs/rag

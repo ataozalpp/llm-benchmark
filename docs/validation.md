@@ -4,6 +4,31 @@ This document summarizes completed software and local operational validation.
 The real-model results are small diagnostic smoke runs, not statistically
 sufficient model benchmarks.
 
+## RAG scenario suite checkpoint (2026-12-09)
+
+`feature/rag-scenarios-lite`, stage B: the fictional, fully labelled
+`kelpline-docs-scenarios-v1` suite (44 chunks, 22 scenarios, every type at
+least twice) and six configs. See
+[Kelpline scenario suite](rag.md#kelpline-scenario-suite).
+
+- Full forced-offline regression without the MCP server Python or the
+  PostgreSQL test URL: **3933 passed, 13 skipped** (stage A: 3907 passed,
+  13 skipped). Ruff and `git diff --check` passed.
+- New coverage (`tests/test_rag_kelpline_suite.py`, config and prompt tests):
+  type distribution and full labelling; gold IDs in the corpus; a normalized
+  reference answer in a gold chunk for every answerable scenario except the
+  two listed computed ones, whose values the test recomputes from their gold
+  chunks; trap chunks (superseded, distractor, injection) present, never gold
+  and free of the answer; the fictional note kept in `examples/rag/README.md`
+  rather than the corpus; reference answers absent from every registered
+  prompt; `suite_hash` and fixed-profile `run_fingerprint` pinned.
+- Synthetic provider, K=4, `max_context_chars` 1200: BM25 and hybrid both
+  completed 22/22 with `context_evidence_recall` mean 0.94 (17 measured;
+  `q-qlb-plan` and `q-overage-cost-500` 0.5, the rest 1.0). Hybrid used the
+  pinned embedding model from the local cache. Synthetic results validate the
+  pipeline only; they are not a model-quality claim.
+- No real-model requests were made for this step.
+
 ## RAG scenario-type checkpoint (2026-12-09)
 
 `feature/rag-scenarios-lite`, stage A (code only; the labelled fictional suite

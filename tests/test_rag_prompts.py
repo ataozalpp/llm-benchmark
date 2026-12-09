@@ -161,7 +161,12 @@ def test_current_prompts_contain_no_example_values(version):
 
 @pytest.mark.parametrize("version", sorted(PROMPTS))
 @pytest.mark.parametrize(
-    "name", ["policy_qa_smoke.json", "policy_qa_failure_cases.json"]
+    "name",
+    [
+        "policy_qa_smoke.json",
+        "policy_qa_failure_cases.json",
+        "kelpline_docs_scenarios.json",
+    ],
 )
 def test_prompt_does_not_leak_reference_answers(version, name):
     prompt = PROMPTS[version].casefold()

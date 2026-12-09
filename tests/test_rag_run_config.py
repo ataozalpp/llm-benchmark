@@ -243,3 +243,38 @@ def test_failure_case_configs_point_at_their_fixture(name, retriever, provider):
 def test_opt_in_failure_case_configs_keep_a_placeholder_model(name):
     loaded = load_rag_run_config(ROOT / "configs" / name)
     assert loaded.config.model.model_id == "replace-with-your-model-id"
+
+
+@pytest.mark.parametrize(
+    ("name", "retriever", "provider", "k"),
+    [
+        ("rag_kelpline_scenarios_synthetic.yaml", "bm25", "synthetic", 4),
+        ("rag_kelpline_scenarios_hybrid_synthetic.yaml", "hybrid", "synthetic", 4),
+        ("rag_kelpline_scenarios_openai_compatible.yaml", "bm25", "openai_compatible", 4),
+        (
+            "rag_kelpline_scenarios_hybrid_openai_compatible.yaml",
+            "hybrid",
+            "openai_compatible",
+            4,
+        ),
+        # Retrieval-pressure condition.
+        ("rag_kelpline_scenarios_k2_openai_compatible.yaml", "bm25", "openai_compatible", 2),
+        (
+            "rag_kelpline_scenarios_k2_hybrid_openai_compatible.yaml",
+            "hybrid",
+            "openai_compatible",
+            2,
+        ),
+    ],
+)
+def test_kelpline_configs_point_at_their_suite(name, retriever, provider, k):
+    loaded = load_rag_run_config(ROOT / "configs" / name)
+    suite = ROOT / "examples/rag/kelpline_docs_scenarios.json"
+    assert loaded.suite_path == suite.resolve()
+    assert loaded.output_dir == (ROOT / "outputs/rag").resolve()
+    assert loaded.config.retriever == retriever
+    assert loaded.config.provider == provider
+    assert loaded.config.k == k
+    assert loaded.config.max_context_chars == 1200
+    if provider == "openai_compatible":
+        assert loaded.config.model.model_id == "replace-with-your-model-id"

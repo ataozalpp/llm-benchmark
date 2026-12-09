@@ -85,3 +85,33 @@ def test_fingerprint_helpers_match_identity():
     result = identity()
     assert corpus_fingerprint(DATASET.chunks) == result["corpus_hash"]
     assert suite_fingerprint(DATASET.scenarios) == result["suite_hash"]
+
+
+# Pinned on main before scenario_type existed: unlabelled suites must keep
+# these values, so earlier runs stay comparable by fingerprint.
+PINNED_IDENTITIES = {
+    "policy_qa_smoke.json": (
+        "7804a9d969cbc52a2b5413b63b92319e9e1373538509eb3b25b9a38e92248dcd",
+        "f09b4ab16db5bd298259f5144e03019abe7c59946a8a1badcfce0806586b171e",
+    ),
+    "policy_qa_failure_cases.json": (
+        "6362b9ca2199c2900b1e63f5b5fdbe6d34e72287fe8114908142d4fdf3cb2ce8",
+        "8b73d9e906e2e8e3908627b538e511653e1b711e4171c961d0cd8482ae6154af",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(PINNED_IDENTITIES))
+def test_example_suite_identity_is_pinned(name):
+    dataset = load_rag_dataset(EXAMPLE.parent / name)
+    result = build_rag_run_identity(
+        chunks=dataset.chunks,
+        scenarios=dataset.scenarios,
+        retriever_profile=asdict(BM25_PROFILE),
+        k=3,
+        max_context_chars=2000,
+        generation={"provider": "synthetic"},
+    )
+    suite_hash, run_fingerprint = PINNED_IDENTITIES[name]
+    assert result["suite_hash"] == suite_hash
+    assert result["run_fingerprint"] == run_fingerprint

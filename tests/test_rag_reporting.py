@@ -414,7 +414,7 @@ def test_unanswerable_cases_are_not_full_context_eligible():
 
 
 def test_summary_is_versioned():
-    assert summarize_pairs(make_case("a"))["summary_schema_version"] == 2
+    assert summarize_pairs(make_case("a"))["summary_schema_version"] == 3
 
 
 def test_unlabelled_suite_reports_one_untyped_group_equal_to_the_total():
@@ -490,3 +490,125 @@ def test_breakdown_keeps_metrics_separate_with_their_own_denominators():
     for key in ("case_count", "answerable_case_count", "unanswerable_case_count"):
         assert sum(group[key] for group in groups.values()) == report[key]
     assert not {"score", "overall_score", "composite"} & set(report)
+
+
+# --- Lenient metrics (rag-match-v2) -----------------------------------------
+
+
+def test_contains_reference_uses_the_exact_match_denominator():
+    report = summarize_pairs(
+        make_case("exact"),
+        make_case("sentence", answer="The refund period is 30 days."),
+        make_case("wrong", answer="The refund period is 60 days."),
+        make_case("abstained", answer="", citations=(), abstained=True),
+        make_case("invalid", status="invalid_response"),
+        make_case("failed", status="provider_failed"),
+        make_case("unanswerable", answerable=False),
+    )
+
+    assert report["answer_exact_match"] == {
+        "numerator": 1,
+        "denominator": 6,
+        "rate": 1 / 6,
+    }
+    assert report["answer_contains_reference"] == {
+        "numerator": 2,
+        "denominator": 6,
+        "rate": 2 / 6,
+    }
+
+
+def abstention_cases():
+    return (
+        # Valid abstention: counts for both metrics.
+        make_case("valid", answerable=False, answer="", citations=(), abstained=True),
+        # Contract violation: abstained true with an explanation.
+        make_case(
+            "with_content",
+            answerable=False,
+            answer="The context does not contain this.",
+            citations=(),
+            abstained=True,
+        ),
+        # Contract violation: abstained true with citations.
+        make_case(
+            "with_citations",
+            answerable=False,
+            answer="",
+            citations=("refund",),
+            abstained=True,
+        ),
+        # Confident wrong answer, unreadable JSON and a provider failure.
+        make_case("confident", answerable=False, answer="96"),
+        make_case("bad_json", answerable=False, status="invalid_response"),
+        make_case("failed", answerable=False, status="provider_failed"),
+    )
+
+
+def test_abstention_attempted_counts_contract_violations_with_abstained_true():
+    report = summarize_pairs(*abstention_cases())
+
+    assert report["invalid_response_reasons"] == {
+        "abstention_with_content": 2,
+        "invalid_json": 1,
+    }
+    assert report["unanswerable_abstention"] == {
+        "numerator": 1,
+        "denominator": 6,
+        "rate": 1 / 6,
+    }
+    assert report["abstention_attempted"] == {
+        "numerator": 3,
+        "denominator": 6,
+        "rate": 0.5,
+    }
+    assert (
+        report["abstention_attempted"]["numerator"]
+        >= report["unanswerable_abstention"]["numerator"]
+    )
+
+
+def test_abstention_attempted_ignores_answerable_cases():
+    report = summarize_pairs(
+        make_case("abstained", answer="", citations=(), abstained=True),
+        make_case("with_content", answer="Not stated.", citations=(), abstained=True),
+    )
+
+    assert report["invalid_response_reasons"] == {"abstention_with_content": 1}
+    assert report["abstention_attempted"] == {
+        "numerator": 0,
+        "denominator": 0,
+        "rate": None,
+    }
+
+
+def test_lenient_metrics_appear_per_scenario_type_with_their_own_denominators():
+    report = summarize_pairs(
+        make_case("n1", scenario_type="numeric", answer="It is 30 days."),
+        make_case("n2", scenario_type="numeric", answer="60 days"),
+        make_case(
+            "u1",
+            answerable=False,
+            scenario_type="unanswerable_near_miss",
+            answer="Not in the context.",
+            citations=(),
+            abstained=True,
+        ),
+        make_case("u2", answerable=False, scenario_type="unanswerable_near_miss"),
+    )
+    numeric = report["by_scenario_type"]["numeric"]
+    near_miss = report["by_scenario_type"]["unanswerable_near_miss"]
+
+    assert numeric["answer_contains_reference"] == {
+        "numerator": 1,
+        "denominator": 2,
+        "rate": 0.5,
+    }
+    assert numeric["abstention_attempted"]["rate"] is None
+    assert near_miss["answer_contains_reference"]["rate"] is None
+    assert near_miss["abstention_attempted"] == {
+        "numerator": 1,
+        "denominator": 2,
+        "rate": 0.5,
+    }
+    assert near_miss["unanswerable_abstention"]["numerator"] == 0

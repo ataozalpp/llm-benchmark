@@ -5,7 +5,7 @@ from ..retrieval.models import Chunk
 from .models import RagScenario
 from .prompts import DEFAULT_PROMPT_VERSION, validate_prompt_version
 
-RAG_EVALUATOR_VERSION = "rag-exact-v1"
+RAG_EVALUATOR_VERSION = "rag-match-v2"
 CONTEXT_POLICY_VERSION = "whole-chunk-json-chars-v1"
 
 

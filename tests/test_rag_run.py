@@ -884,9 +884,24 @@ def test_unlabelled_run_writes_v2_artifacts_with_untyped_breakdown(tmp_path):
     assert manifest["artifact_schema_version"] == 2
     assert {row["schema_version"] for row in rows} == {2}
     assert {row["scenario_type"] for row in rows} == {None}
-    assert summary["summary_schema_version"] == 2
+    assert summary["summary_schema_version"] == 3
     assert list(summary["by_scenario_type"]) == ["untyped"]
     assert summary["by_scenario_type"]["untyped"]["case_count"] == 5
+    assert manifest["evaluator_version"] == "rag-match-v2"
+    # Lenient metrics share the strict metrics' denominators.
+    assert (
+        summary["answer_contains_reference"]["denominator"]
+        == summary["answer_exact_match"]["denominator"]
+    )
+    assert (
+        summary["abstention_attempted"]["denominator"]
+        == summary["unanswerable_abstention"]["denominator"]
+    )
+    assert all(
+        "answer_contains_reference" in row["evaluation"]
+        for row in rows
+        if row["evaluation"] is not None
+    )
 
 
 def test_labelled_run_records_types_in_rows_and_summary(tmp_path):

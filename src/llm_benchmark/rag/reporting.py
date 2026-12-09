@@ -6,8 +6,13 @@ from .models import SCENARIO_TYPES, UNTYPED_LABEL, RagScenario
 from .suite import RagSuiteCase
 
 # Version 2 adds summary_schema_version and by_scenario_type; summaries
-# without the field are version 1.
-SUMMARY_SCHEMA_VERSION = 2
+# without the field are version 1. Version 3 adds answer_contains_reference
+# and abstention_attempted (evaluator rag-match-v2).
+SUMMARY_SCHEMA_VERSION = 3
+
+# The parser raises this code only after reading a boolean abstained: true,
+# so the flag of such an invalid response is known without re-parsing.
+ATTEMPTED_ABSTENTION_FAILURE_CODE = "abstention_with_content"
 
 STATUSES = (
     "completed",
@@ -141,7 +146,9 @@ def _aggregate(
     answerable_count = 0
     unanswerable_count = 0
     correct_answers = 0
+    contained_answers = 0
     correct_abstentions = 0
+    attempted_abstentions = 0
     full_context_count = 0
     full_context_correct = 0
     no_citations = 0
@@ -173,6 +180,10 @@ def _aggregate(
                 and result.evaluation.answer_exact_match is True
             )
             correct_answers += exact
+            contained_answers += (
+                result.evaluation is not None
+                and result.evaluation.answer_contains_reference is True
+            )
 
             if recall == 1.0:
                 full_context_count += 1
@@ -181,6 +192,9 @@ def _aggregate(
             unanswerable_count += 1
             if result.answer is not None:
                 correct_abstentions += result.answer.abstained
+                attempted_abstentions += result.answer.abstained
+            elif result.failure_code == ATTEMPTED_ABSTENTION_FAILURE_CODE:
+                attempted_abstentions += 1
 
         if result.evaluation is not None:
             if result.evaluation.citation_count == 0:
@@ -210,10 +224,12 @@ def _aggregate(
             full_context_correct,
             full_context_count,
         ),
+        "answer_contains_reference": _rate(contained_answers, answerable_count),
         "unanswerable_abstention": _rate(
             correct_abstentions,
             unanswerable_count,
         ),
+        "abstention_attempted": _rate(attempted_abstentions, unanswerable_count),
         "context_evidence_recall": _mean(
             context_recalls,
             answerable_count,

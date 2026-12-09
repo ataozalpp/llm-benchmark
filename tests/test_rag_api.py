@@ -429,7 +429,9 @@ def test_scenario_types_reach_results_and_summary(rag_api):
         "q-gift-card": "unanswerable_near_miss",
     }
     summary = client.get(f"/api/v1/runs/{run_id}").json()["summary"]
-    assert summary["summary_schema_version"] == 2
+    assert summary["summary_schema_version"] == 3
+    assert summary["abstention_attempted"]["denominator"] == 1
+    assert summary["answer_contains_reference"]["denominator"] == 4
     groups = summary["by_scenario_type"]
     assert list(groups) == ["single_hop", "unanswerable_near_miss"]
     assert groups["unanswerable_near_miss"]["unanswerable_abstention"][

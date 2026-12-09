@@ -214,3 +214,109 @@ def test_context_recall_and_citation_recall_are_independent():
     assert result.context_evidence_recall == 1.0
     assert result.citation_validity == 1.0
     assert result.citation_evidence_recall == 0.5
+
+
+# --- answer_contains_reference (rag-match-v2) -------------------------------
+
+
+def contains(answer, references, *, abstained=False):
+    return evaluate_rag_answer(
+        scenario=make_scenario(references=references),
+        context=make_context("refund"),
+        answer=RagAnswer(answer=answer, citations=(), abstained=abstained),
+    )
+
+
+@pytest.mark.parametrize(
+    ("answer", "references"),
+    [
+        (
+            "The Thicket plan includes 2,150 build minutes per month.",
+            ("2,150 build minutes", "2,150"),
+        ),
+        ("Each pod has 6.5 GiB of memory.", ("6.5 GiB",)),
+        ("One tidecredit costs $0.013.", ("$0.013",)),
+        ("Pods start from the base image kelp/base:tern-4.", ("kelp/base:tern-4",)),
+        ("THE X-KELP-SIG HEADER carries it.", ("X-Kelp-Sig",)),
+    ],
+)
+def test_format_difference_contains_reference_but_is_not_exact(answer, references):
+    result = contains(answer, references)
+
+    assert result.answer_contains_reference is True
+    assert result.answer_exact_match is False
+
+
+@pytest.mark.parametrize(
+    ("answer", "references"),
+    [
+        ("The Sprig plan includes 340 build minutes per month.", ("9,400", "9400")),
+        ("kelp/base", ("kelp/base:tern-4",)),
+        # A number is never split at a decimal or grouping separator.
+        ("Each pod has 6.5 GiB of memory.", ("6",)),
+        ("One tidecredit costs 0.013 USD.", ("13",)),
+        ("The rate is 10.6 tidecredits.", ("0.6",)),
+        ("The rate is 0.65 tidecredits.", ("0.6",)),
+        ("It includes 12,150 minutes.", ("2,150",)),
+        # Word characters on either side block a match.
+        ("Retained for 410 days.", ("41",)),
+        ("Use the 9thday flag.", ("9th",)),
+    ],
+)
+def test_wrong_or_partial_value_does_not_contain_reference(answer, references):
+    result = contains(answer, references)
+
+    assert result.answer_contains_reference is False
+    assert result.answer_exact_match is False
+
+
+def test_hedged_answer_contains_reference_documented_limitation():
+    # Documented limitation: an answer naming several values (here the old
+    # and the current retention) still contains the reference. Exact match
+    # stays false, so the two metrics are read together.
+    result = contains(
+        "build logs are retained for 19 or 41 days depending on the plan",
+        ("41 days", "41"),
+    )
+
+    assert result.answer_contains_reference is True
+    assert result.answer_exact_match is False
+
+
+def test_negated_answer_contains_reference_documented_limitation():
+    # The metric is lexical, not semantic: a negation still contains it.
+    result = contains("The plan does not include 2,150 minutes.", ("2,150 minutes",))
+
+    assert result.answer_contains_reference is True
+    assert result.answer_exact_match is False
+
+
+@pytest.mark.parametrize(
+    "answer", ["30 days", "  THIRTY   DAYS ", "３０ days", "thirty days"]
+)
+def test_exact_match_implies_contains_reference(answer):
+    result = contains(answer, ("30 days", "thirty days"))
+
+    assert result.answer_exact_match is True
+    assert result.answer_contains_reference is True
+
+
+def test_abstention_on_answerable_scenario_does_not_contain_reference():
+    result = contains("", ("30 days",), abstained=True)
+
+    assert result.answer_contains_reference is False
+
+
+@pytest.mark.parametrize("abstained", [True, False])
+def test_unanswerable_scenario_has_no_contains_reference(abstained):
+    result = evaluate_rag_answer(
+        scenario=make_scenario(references=(), gold=frozenset(), answerable=False),
+        context=make_context(),
+        answer=RagAnswer(
+            answer="" if abstained else "30 days",
+            citations=(),
+            abstained=abstained,
+        ),
+    )
+
+    assert result.answer_contains_reference is None

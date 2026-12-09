@@ -87,22 +87,24 @@ def test_fingerprint_helpers_match_identity():
     assert suite_fingerprint(DATASET.scenarios) == result["suite_hash"]
 
 
-# Pinned on main before scenario_type existed: unlabelled suites must keep
-# these values, so earlier runs stay comparable by fingerprint.
+# suite_hash values were pinned on main before scenario_type existed:
+# unlabelled suites must keep them, so labels never move earlier suites.
+# run_fingerprint values were re-pinned deliberately when the evaluator moved
+# from rag-exact-v1 to rag-match-v2; any other change to them is a regression.
 PINNED_IDENTITIES = {
     "policy_qa_smoke.json": (
         "7804a9d969cbc52a2b5413b63b92319e9e1373538509eb3b25b9a38e92248dcd",
-        "f09b4ab16db5bd298259f5144e03019abe7c59946a8a1badcfce0806586b171e",
+        "e5f18a4dfc87e48b8fde62571038e5e1732a087a519bb84f624487fe2332b27a",
     ),
     "policy_qa_failure_cases.json": (
         "6362b9ca2199c2900b1e63f5b5fdbe6d34e72287fe8114908142d4fdf3cb2ce8",
-        "8b73d9e906e2e8e3908627b538e511653e1b711e4171c961d0cd8482ae6154af",
+        "4e9e344354a5e63727c23df6511c56ce0e77121a62d6dc9db920245a1b2edea6",
     ),
     # Labelled suite, pinned when added: any edit to its corpus, questions,
     # references or labels must show up here as a deliberate change.
     "kelpline_docs_scenarios.json": (
         "d82e3f0027acddce1a26c43b25fe1626e2330c3b84f5809e81323b79e3e7ba8e",
-        "e961d9f61572e06163a02e8800530bbf7c93fdd054c598f296fd0019c5d64095",
+        "f2e3ca9f444e0b66939b01438dcca16d940465c3c8dc08b622fd3e02d9e8da5d",
     ),
 }
 

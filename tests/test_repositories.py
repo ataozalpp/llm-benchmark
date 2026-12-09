@@ -585,7 +585,7 @@ def test_rag_run_has_no_seed_and_persists_case_results(
     stored = repositories["rag_cases"].add_many(
         run.id,
         [
-            rag_case("q1"),
+            rag_case("q1", scenario_type="single_hop"),
             rag_case(
                 "q2",
                 answerable=False,
@@ -601,6 +601,8 @@ def test_rag_run_has_no_seed_and_persists_case_results(
     assert listed == stored
     assert listed[0].context_chunk_ids == ["a"]
     assert listed[1].failure_code == "abstention_with_content"
+    assert listed[0].scenario_type == "single_hop"
+    assert listed[1].scenario_type is None
 
 
 def test_rag_case_results_are_atomic_and_unique(repositories: dict[str, Any]) -> None:

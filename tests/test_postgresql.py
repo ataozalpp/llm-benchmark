@@ -16,7 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from llm_benchmark.api import create_app
 from llm_benchmark.db import DATABASE_URL_ENV, create_db_engine
 from llm_benchmark.db.errors import UniquenessConflictError
-from llm_benchmark.db.records import SampleResultCreate
+from llm_benchmark.db.records import RagCaseResultCreate, SampleResultCreate
 from llm_benchmark.db.registry import create_registry_repositories
 from llm_benchmark.worker import create_worker
 
@@ -29,7 +29,7 @@ EXPECTED_TABLES = {
     "sample_results",
     "rag_case_results",
 }
-EXPECTED_REVISION = "20261110_0002"
+EXPECTED_REVISION = "20261209_0003"
 APPLICATION_TABLES_IN_DELETE_ORDER = (
     "rag_case_results",
     "sample_results",
@@ -214,6 +214,72 @@ def test_postgresql_schema_constraints(postgres_database_url: str) -> None:
         assert {"api_key", "password", "secret", "bearer_token"}.isdisjoint(all_columns)
     finally:
         engine.dispose()
+
+
+@pytest.mark.postgres
+def test_postgresql_rag_case_scenario_type_round_trip(
+    postgres_database_url: str,
+) -> None:
+    engine = create_db_engine(postgres_database_url)
+    try:
+        columns = {
+            column["name"]: column
+            for column in inspect(engine).get_columns("rag_case_results")
+        }
+    finally:
+        engine.dispose()
+    assert columns["scenario_type"]["nullable"] is True
+
+    registry = create_registry_repositories(postgres_database_url)
+    suffix = uuid4().hex
+    endpoint = registry.endpoints.create(
+        name=f"endpoint-{suffix}", provider_type="mock", base_url="mock://provider"
+    )
+    model = registry.models.create(
+        name="PostgreSQL Mock",
+        model_identifier=f"mock-{suffix}",
+        endpoint_id=endpoint.id,
+        reasoning_policy="unsupported",
+    )
+    dataset = registry.datasets.create(
+        name=f"rag-{suffix}",
+        source_type="local",
+        source_uri=f"fixture://rag-{suffix}",
+        revision=None,
+        split="test",
+        task_type="rag",
+        adapter_type="rag_suite_json_v1",
+        metadata={},
+    )
+    run = registry.runs.create_queued(
+        experiment_name="rag",
+        model_id=model.id,
+        dataset_id=dataset.id,
+        resolved_config={"schema_version": 1},
+        config_hash="c" * 64,
+        seed=None,
+        sample_count=2,
+        artifact_directory="outputs/api/rag",
+        task_type="rag",
+    )
+
+    def case(query_id: str, answerable: bool, scenario_type: str | None):
+        return RagCaseResultCreate(
+            query_id=query_id,
+            answerable=answerable,
+            scenario_type=scenario_type,
+            status="provider_failed",
+            retrieved_chunk_ids=[],
+            context_chunk_ids=[],
+        )
+
+    stored = registry.rag_cases.add_many(
+        run.id,
+        [case("q1", True, "multi_hop"), case("q2", False, None)],
+    )
+    listed = registry.rag_cases.list_by_run_id(run.id)
+    assert listed == stored
+    assert [item.scenario_type for item in listed] == ["multi_hop", None]
 
 
 def _sample(sample_id: str, *, ttft_ms: float | None = None) -> SampleResultCreate:

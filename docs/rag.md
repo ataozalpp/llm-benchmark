@@ -188,6 +188,23 @@ and whitespace normalization. Punctuation is preserved.
 Exact match is evaluated only for answerable scenarios. It is a
 short-answer baseline and does not measure semantic equivalence.
 
+Answer contains reference (`answer_contains_reference`, evaluator
+`rag-match-v2`) is a lenient companion to exact match, also defined only for
+answerable scenarios. It is true when the answer did not abstain and some
+normalized reference occurs in the normalized answer (same normalization as
+exact match) without touching a word character on either side and without
+splitting a number: `6` does not match inside `6.5`, `13` not inside `0.013`,
+`0.6` not inside `10.6` or `0.65`. A full sentence such as "The Thicket plan
+includes 2,150 build minutes per month." contains the reference `2,150` but is
+not an exact match. Every exact match also contains a reference.
+
+Limitations: the match is lexical. An answer that names several values
+contains the reference if one of them is right ("19 or 41 days" contains
+`41 days`, mixing the old and the current value), and so does a negated
+answer ("does not include 2,150 minutes" contains `2,150 minutes`). The metric
+does not measure semantic equivalence; read it together with exact match,
+never instead of it.
+
 Abstention correctness uses corpus-level answerability.
 
 Context evidence recall measures the fraction of gold evidence IDs
@@ -231,6 +248,20 @@ Answer exact match uses all answerable cases as the denominator, including
 provider failures, invalid responses, and incomplete generation. Unanswerable
 abstention uses all unanswerable cases; only valid abstaining answers count.
 An empty denominator produces null, not zero or NaN.
+
+`answer_contains_reference` uses the exact-match denominator (all answerable
+cases, including failures); only completed cases can count.
+`abstention_attempted` uses the unanswerable-abstention denominator and
+counts cases where the model set `abstained: true`, whether or not the answer
+contract was met: valid abstentions plus invalid responses with failure code
+`abstention_with_content`. The parser raises that code only after reading a
+boolean `abstained: true`, so the flag is known without re-parsing the raw
+response. Other invalid responses (for example `invalid_json` or
+`wrong_fields`) do not count, because their flag is missing or untrusted;
+they remain visible in `invalid_response_reasons`. Abstentions on answerable
+cases do not enter this metric. `abstention_attempted` is never below
+`unanswerable_abstention`, and `answer_contains_reference` never below
+`answer_exact_match`; neither replaces the strict metric.
 
 `answer_exact_match_given_full_context` restricts the exact-match denominator
 to answerable cases whose context contains every gold evidence chunk (context
@@ -444,16 +475,19 @@ The manifest records a run fingerprint over:
 | `prompt_version` | The selected registered prompt (default `rag-grounded-json-v1`). |
 | `generation_config_hash` | Provider kind, endpoint alias, model ID, temperature, and `max_tokens`; with `json_schema`, also `structured_output` and `answer_schema_version`. |
 | `evaluation_config_hash` | `k` and `max_context_chars`. |
-| `evaluator_version` | `rag-exact-v1`. |
+| `evaluator_version` | `rag-match-v2` (`rag-exact-v1` before the lenient metrics). |
 
 The structured-output fields are added only when enabled, so unconstrained
 runs keep the `generation_config_hash` they had before the option existed.
 Likewise `scenario_type` enters `suite_hash` only when set: unlabelled suites
 keep their earlier `suite_hash` and `run_fingerprint` (pinned in
 `tests/test_rag_identity.py`), and labelling or relabelling a suite changes
-only `suite_hash` and the fingerprint. The per-type breakdown is a summary
-addition, not an evaluation change, so `evaluator_version` stays
-`rag-exact-v1`.
+only `suite_hash` and the fingerprint. The per-type breakdown was a summary
+addition, not an evaluation change, so `evaluator_version` stayed
+`rag-exact-v1`. Adding `answer_contains_reference` to each case evaluation and
+the two lenient metrics to the summary is an evaluation change: the evaluator
+moved to `rag-match-v2`, which changes `run_fingerprint` (re-pinned in
+`tests/test_rag_identity.py`) and nothing else in the identity.
 The base URL and timeout are operational settings and are not part of the
 identity or manifest. The model ID is the identifier reported to the endpoint;
 it does not pin weights, quantization, or chat template.
@@ -482,9 +516,11 @@ Each run writes `outputs/rag/<run_id>/`:
   response with finish reason and token usage, the parsed answer, the
   evaluation, and retrieval/generation latency. Context text and reference
   answers are not written.
-- `summary.json`: the `summarize_rag` output (`summary_schema_version: 2`,
+- `summary.json`: the `summarize_rag` output (`summary_schema_version: 3`,
   including `invalid_response_reasons`, `answer_exact_match_given_full_context`,
-  and `by_scenario_type`; summaries without the version field are version 1)
+  `answer_contains_reference`, `abstention_attempted`, and `by_scenario_type`;
+  version 2 lacks the two lenient metrics, and summaries without the version
+  field are version 1)
   plus `model_load_ms`,
   `index_build_ms`, `retrieval_total_ms`, `generation_total_ms`, and
   `wall_time_ms`. It is written only for completed runs.
@@ -548,6 +584,13 @@ pause is slower than later runs (observed about 40 s versus 12 s).
   `response.text` in `results.jsonl` for the raw output.
 - Exact match does not credit verbose or shortened answers that are
   semantically correct (for example a full sentence containing the reference).
+  `answer_contains_reference` minus `answer_exact_match` counts answers that
+  contain a reference but are not exact: mostly format, but also hedged or
+  negated answers, so inspect those rows before calling them correct.
+- `abstention_attempted` minus `unanswerable_abstention` counts unanswerable
+  cases where the model tried to abstain but broke the answer contract
+  (`abstention_with_content`). The rest of the unanswerable denominator are
+  answers given anyway or other invalid responses.
 
 Real-model observations are recorded in `validation.md`.
 
@@ -564,7 +607,10 @@ Real-model observations are recorded in `validation.md`.
 Both runs must be completed, with every scenario row present in order and
 belonging to that run. The suite file must reproduce the runs' `corpus_hash`
 and `suite_hash`. The runs must also agree on `evaluation_config_hash`,
-`evaluator_version`, `context_policy_version`, `k`, and `max_context_chars`.
+`evaluator_version`, `context_policy_version`, `k`, and `max_context_chars`;
+runs evaluated with `rag-exact-v1` and `rag-match-v2` are therefore
+incompatible (exit code 2), and an earlier run must be recorded again to be
+compared with a newer one.
 `prompt_version`, `generation_config_hash`, and `retriever_profile_hash` may
 differ; the report lists the differing ones as `varied_fields` and states
 when none differ. Nothing is retrieved or generated again. Artifact and row
@@ -578,7 +624,8 @@ denominators as the summary: a case without an evaluation counts as
 incorrect. `delta` is candidate minus baseline. It also lists
 `status_transitions`, `failure_code_changes`, `context_changed`, and
 `answer_changed` (both parsed answers), plus the recorded summary values of
-both runs. There is no combined score. The output file must not exist; exit
+both runs, including `answer_contains_reference` and `abstention_attempted`
+(null in a summary that predates them). There is no combined score. The output file must not exist; exit
 code 2 reports invalid or incompatible inputs.
 
 For one variable at a time, change only the prompt, only the structured
@@ -653,7 +700,9 @@ answer, evaluation, token counts, and latencies. Context text and reference
 answers are not stored. Answerability and scenario type are read from the
 checksum-verified suite, not from result rows. The run summary stored on
 `benchmark_runs` can have the version 1 shape (runs before this change, no
-`by_scenario_type`) or version 2. Artifacts, including `trace.jsonl` and the terminal
+`by_scenario_type`), version 2, or version 3 (adds the lenient metrics);
+case evaluations from `rag-match-v2` add `answer_contains_reference` to the
+JSON `evaluation` column, so no migration is needed. Artifacts, including `trace.jsonl` and the terminal
 `trace_status`, are written as for the CLI under
 `outputs/api/rag/<run_id>/`; traces are not stored in the database. Database
 rows and files are not one

@@ -29,8 +29,33 @@ is stage B). See [RAG scenario types](rag.md#scenario-types).
   to the totals; labels reach `results.jsonl`, `rag_case_results` and the
   results API but not the HTTP payload or `trace.jsonl` (sentinel test);
   SQLite upgrade/downgrade/re-upgrade of `20261209_0003` keeps existing rows.
-- Pending (maintainer): PostgreSQL tests with
-  `LLM_BENCHMARK_TEST_POSTGRES_URL` and a Docker Compose RAG smoke.
+- PostgreSQL (maintainer, 2026-12-09): Compose `postgres` service, database
+  `llm_benchmark_test`: **6 passed**.
+- Docker Compose RAG smoke (maintainer, 2026-12-09), built from a clean tree
+  with `LLM_BENCHMARK_GIT_REVISION`:
+  - `migrate` exited 0 and logged
+    `Running upgrade 20261110_0002 -> 20261209_0003, Add the scenario type to
+    RAG case results.` The migration was applied to a populated database
+    holding records since August.
+  - A labelled suite (a copy of `policy_qa_smoke.json`: four questions
+    `single_hop`, `q-gift-card` `unanswerable_out_of_scope`) was uploaded as
+    `rag_json` (dataset 13).
+  - `POST /api/v1/rag-runs` (model 15, mock/synthetic, `bm25`, k=2,
+    `max_context_chars` 2000) created run 10, which reached `completed`.
+  - `GET /api/v1/rag-runs/10/results`: all five rows carry `scenario_type`
+    (four `single_hop`, one `unanswerable_out_of_scope`); `answerable` is
+    consistent with the types.
+  - `summary.summary_schema_version`: 2. `by_scenario_type`:
+    - `single_hop`: 4 cases; completion 4/4; `answer_exact_match` 0/4;
+      `unanswerable_abstention` 0/0 (rate `null`); `context_evidence_recall`
+      mean 0.75 (4/4 measured; `q-refund` 0.0 because BM25 does not match the
+      "Refunds" stem, a known finding); `citation_validity` mean 1.0.
+    - `unanswerable_out_of_scope`: 1 case; completion 1/1;
+      `answer_exact_match` 0/0 (rate `null`); `unanswerable_abstention` 0/1;
+      `context_evidence_recall` mean `null` (0 eligible);
+      `citation_validity` mean 1.0.
+  - Synthetic provider results validate the pipeline only; they are not a
+    model-quality claim.
 - No real-model requests were made for this step.
 
 ## Code provenance checkpoint (2026-11-30)

@@ -38,14 +38,19 @@ SUMMARY_FIELDS = (
     "invalid_response_reasons",
     "answer_exact_match",
     "answer_exact_match_given_full_context",
+    "answer_contains_reference",
     "unanswerable_abstention",
+    "abstention_attempted",
     "context_evidence_recall",
     "citation_validity",
 )
 
 
 # Version 2 only adds scenario_type to rows and by_scenario_type to the summary;
-# the fields compared here are identical in both versions.
+# the fields compared here are identical in both versions. Summary fields a
+# recorded summary lacks (for example the lenient metrics before summary
+# schema 3) are reported as null. Runs from different evaluator versions never
+# reach that point: evaluator_version is a matching field.
 SUPPORTED_SCHEMA_VERSIONS = (1, 2)
 
 

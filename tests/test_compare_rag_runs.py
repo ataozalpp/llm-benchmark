@@ -172,3 +172,58 @@ def test_unknown_artifact_schema_version_is_rejected(make_run, version):
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(ValueError, match="Unsupported RAG manifest"):
         compare_runs(make_run.suite_path, baseline, candidate)
+
+
+def record_as_rag_exact_v1(run_dir: Path) -> None:
+    """Rewrite a run as if it was evaluated before the rag-match-v2 bump."""
+    manifest_path = run_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["evaluator_version"] = "rag-exact-v1"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def test_lenient_metrics_are_reported_in_recorded_summaries(make_run):
+    report = compare_runs(make_run.suite_path, make_run(), make_run())
+
+    for side in ("baseline", "candidate"):
+        recorded = report["recorded_summaries"][side]
+        assert recorded["answer_contains_reference"]["denominator"] == 4
+        assert recorded["abstention_attempted"]["denominator"] == 1
+
+
+def test_runs_from_different_evaluator_versions_are_incompatible(make_run):
+    baseline, candidate = make_run(), make_run()
+    record_as_rag_exact_v1(baseline)
+
+    with pytest.raises(
+        ValueError, match="Incompatible runs: evaluator_version differs"
+    ):
+        compare_runs(make_run.suite_path, baseline, candidate)
+
+
+def test_cli_exits_2_for_different_evaluator_versions(
+    make_run, tmp_path, monkeypatch, capsys
+):
+    from scripts import compare_rag_runs
+
+    baseline, candidate = make_run(), make_run()
+    record_as_rag_exact_v1(baseline)
+    output = tmp_path / "comparison.json"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "compare_rag_runs",
+            "--suite",
+            str(make_run.suite_path),
+            "--baseline",
+            str(baseline),
+            "--candidate",
+            str(candidate),
+            "--output",
+            str(output),
+        ],
+    )
+
+    assert compare_rag_runs.main() == 2
+    assert "evaluator_version differs" in capsys.readouterr().err
+    assert not output.exists()

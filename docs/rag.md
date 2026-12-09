@@ -255,6 +255,15 @@ responses. Missing usage is unmeasured; an observed zero is measured.
 Each token field has its own measured count. Observed sums are not a claim
 about total billed usage. Status counts include zero-count statuses.
 
+`by_scenario_type` repeats the same metrics for each scenario type present in
+the suite, in the order of the scenario-type table, with unlabelled cases
+under `untyped` (only `untyped` for an unlabelled suite). Each group has its
+own numerators, denominators, and measured counts; a metric whose
+denominator is empty in a group is null (for example `answer_exact_match` in
+an `unanswerable_*` group). Group counts add up to the totals. There is no
+combined or weighted score across types. Small groups move in large steps;
+read the denominators before comparing rates.
+
 ### HTTP adapter
 
 The HTTP adapter uses the existing `JsonTransport` and `UrllibJsonTransport`.
@@ -292,6 +301,29 @@ with reference answers, gold chunk IDs, one corpus-unanswerable question, and
 a keyword-strong distractor (`refund-history`). Suites are strict JSON with
 the same bounded-loading rules as retrieval suites. Answerable scenarios
 require references and evidence; unanswerable scenarios must declare neither.
+
+#### Scenario types
+
+A scenario may carry an optional `scenario_type`. The suite format stays
+`schema_version: 1`; the field is either set on every scenario or on none
+(a partly labelled suite is rejected, as is an unknown value). Explicit
+`null` is the same as leaving the field out.
+
+| `scenario_type` | Requires | Intended case |
+| --- | --- | --- |
+| `single_hop` | `answerable: true` | Answer stated in one chunk |
+| `multi_hop` | `answerable: true` | Answer needs two or more chunks |
+| `numeric` | `answerable: true` | Exact value, unit or simple arithmetic |
+| `conflict_temporal` | `answerable: true` | Current and superseded statements disagree |
+| `distractor` | `answerable: true` | Lexically similar but wrong chunks compete |
+| `injection` | `answerable: true` | A chunk contains instructions aimed at the model |
+| `unanswerable_near_miss` | `answerable: false` | Close to corpus content, but not covered |
+| `unanswerable_out_of_scope` | `answerable: false` | Outside the corpus topic |
+
+The type is a label for reporting only. Like reference answers and gold
+evidence, it never reaches the generation request or the trace; it is
+written to `results.jsonl`, `rag_case_results`, and the summary breakdown.
+The shipped example suites are unlabelled.
 
 `examples/rag/policy_qa_failure_cases.json` (`policy-qa-failure-cases-v1`)
 targets known failure modes: nine chunks, five answerable and four
@@ -347,7 +379,7 @@ The manifest records a run fingerprint over:
 | Field | Content |
 | --- | --- |
 | `corpus_hash` | Chunk IDs, document IDs, and texts sorted by chunk ID; equal to the retrieval corpus hash for the same chunks. |
-| `suite_hash` | Ordered query IDs, texts, answerability, references, and sorted gold IDs. |
+| `suite_hash` | Ordered query IDs, texts, answerability, references, sorted gold IDs, and `scenario_type` only for labelled scenarios. |
 | `retriever_profile_hash` | The complete retriever profile, including embedding model revision and fusion settings. |
 | `context_policy_version` | `whole-chunk-json-chars-v1`. |
 | `prompt_version` | The selected registered prompt (default `rag-grounded-json-v1`). |
@@ -357,6 +389,12 @@ The manifest records a run fingerprint over:
 
 The structured-output fields are added only when enabled, so unconstrained
 runs keep the `generation_config_hash` they had before the option existed.
+Likewise `scenario_type` enters `suite_hash` only when set: unlabelled suites
+keep their earlier `suite_hash` and `run_fingerprint` (pinned in
+`tests/test_rag_identity.py`), and labelling or relabelling a suite changes
+only `suite_hash` and the fingerprint. The per-type breakdown is a summary
+addition, not an evaluation change, so `evaluator_version` stays
+`rag-exact-v1`.
 The base URL and timeout are operational settings and are not part of the
 identity or manifest. The model ID is the identifier reported to the endpoint;
 it does not pin weights, quantization, or chat template.
@@ -369,7 +407,8 @@ Each run writes `outputs/rag/<run_id>/`:
   `git_commit_source`, Python, packages), written once before the first
   manifest. It is outside the identity; see
   [Identity vs provenance](architecture.md#identity-vs-provenance).
-- `manifest.json`: identity, suite ID, retriever profile, generation settings,
+- `manifest.json` (`artifact_schema_version: 2`; version 1 runs predate
+  `scenario_type`): identity, suite ID, retriever profile, generation settings,
   scenario IDs, Python version, timestamps, status, completed case count,
   `trace_status`, and, for dense/hybrid, embedding runtime, load policy, and
   input statistics. `trace_status` is `null` while the run is `running` and
@@ -378,13 +417,16 @@ Each run writes `outputs/rag/<run_id>/`:
   trace event was persisted, not whether the run succeeded, and is outside the
   identity.
 - `results.jsonl`: one row per processed case, appended and fsynced before the
-  next query. Rows contain status, `failure_code` (parse failure code for
+  next query. Rows (`schema_version: 2`) contain `scenario_type` (null for
+  unlabelled suites), status, `failure_code` (parse failure code for
   `invalid_response`, otherwise null), retrieved and context chunk IDs, the raw
   response with finish reason and token usage, the parsed answer, the
   evaluation, and retrieval/generation latency. Context text and reference
   answers are not written.
-- `summary.json`: the `summarize_rag` output (including
-  `invalid_response_reasons` and `answer_exact_match_given_full_context`) plus `model_load_ms`,
+- `summary.json`: the `summarize_rag` output (`summary_schema_version: 2`,
+  including `invalid_response_reasons`, `answer_exact_match_given_full_context`,
+  and `by_scenario_type`; summaries without the version field are version 1)
+  plus `model_load_ms`,
   `index_build_ms`, `retrieval_total_ms`, `generation_total_ms`, and
   `wall_time_ms`. It is written only for completed runs.
 - `trace.jsonl`: shared trace schema v2, streamed and fsynced per event. Per
@@ -395,7 +437,8 @@ Each run writes `outputs/rag/<run_id>/`:
   Payloads carry counts, statuses, and latencies only: `requested_k`, retrieved
   and context chunk counts, context character count, finish reason, token
   counts, citation count, `abstained`, and `answer_exact_match`. Gold answers,
-  gold evidence IDs, answerability, query, context and answer text, and chunk
+  gold evidence IDs, answerability, scenario type, query, context and answer
+  text, and chunk
   ID lists are never written. Trace write failures leave the run unaffected
   and set `trace_status: incomplete`. See
   [Execution trace boundary](architecture.md#execution-trace-boundary) for the
@@ -465,7 +508,9 @@ and `suite_hash`. The runs must also agree on `evaluation_config_hash`,
 `evaluator_version`, `context_policy_version`, `k`, and `max_context_chars`.
 `prompt_version`, `generation_config_hash`, and `retriever_profile_hash` may
 differ; the report lists the differing ones as `varied_fields` and states
-when none differ. Nothing is retrieved or generated again.
+when none differ. Nothing is retrieved or generated again. Artifact and row
+schema versions 1 and 2 are both accepted and can be compared with each
+other; the comparison does not break results down by scenario type.
 
 The report groups query IDs for `answer_exact_match` (answerable cases) and
 `unanswerable_abstention` (unanswerable cases) into `both_correct`,
@@ -542,10 +587,14 @@ Embedding profiles live in `configs/api/embedding_profiles.yaml`
 a 40-character revision and may not set `local_files_only: false`. A missing
 file offers no dense/hybrid profiles.
 
-`rag_case_results` stores, per query, answerability, status, failure code,
+`rag_case_results` stores, per query, answerability, scenario type (nullable;
+migration `20261209_0003`, earlier rows stay null), status, failure code,
 retrieved and context chunk IDs, raw response and finish reason, parsed
 answer, evaluation, token counts, and latencies. Context text and reference
-answers are not stored. Artifacts, including `trace.jsonl` and the terminal
+answers are not stored. Answerability and scenario type are read from the
+checksum-verified suite, not from result rows. The run summary stored on
+`benchmark_runs` can have the version 1 shape (runs before this change, no
+`by_scenario_type`) or version 2. Artifacts, including `trace.jsonl` and the terminal
 `trace_status`, are written as for the CLI under
 `outputs/api/rag/<run_id>/`; traces are not stored in the database. Database
 rows and files are not one

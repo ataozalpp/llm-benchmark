@@ -4,6 +4,35 @@ This document summarizes completed software and local operational validation.
 The real-model results are small diagnostic smoke runs, not statistically
 sufficient model benchmarks.
 
+## RAG scenario-type checkpoint (2026-12-09)
+
+`feature/rag-scenarios-lite`, stage A (code only; the labelled fictional suite
+is stage B). See [RAG scenario types](rag.md#scenario-types).
+
+- Before any code change, `suite_hash` and a fixed-profile `run_fingerprint`
+  of `policy_qa_smoke.json` and `policy_qa_failure_cases.json` were computed
+  with main and pinned in `tests/test_rag_identity.py`; they pass unchanged
+  after the change.
+- Synthetic BM25 runs (K=2, 2000 characters) of both example suites with main
+  and with the branch recorded identical `suite_hash` and `run_fingerprint`
+  (artifact schema 1 vs 2). `scripts.compare_rag_runs` on the
+  failure-case pair (v1 baseline, v2 candidate) reported no varied fields and
+  zero deltas.
+- Full forced-offline regression without the MCP server Python or the
+  PostgreSQL test URL: **3907 passed, 13 skipped** (previously 3866 passed,
+  12 skipped). Ruff passed. The skips are seven MCP stdio and six PostgreSQL
+  (one new: `scenario_type` round trip).
+- New coverage: unknown, `untyped`, non-string and answerability-contradicting
+  types are rejected; partly labelled suites are rejected by the loader and the
+  upload API; explicit `null` equals absent; labels change only `suite_hash`
+  and the fingerprint; per-type groups have their own denominators and add up
+  to the totals; labels reach `results.jsonl`, `rag_case_results` and the
+  results API but not the HTTP payload or `trace.jsonl` (sentinel test);
+  SQLite upgrade/downgrade/re-upgrade of `20261209_0003` keeps existing rows.
+- Pending (maintainer): PostgreSQL tests with
+  `LLM_BENCHMARK_TEST_POSTGRES_URL` and a Docker Compose RAG smoke.
+- No real-model requests were made for this step.
+
 ## Code provenance checkpoint (2026-11-30)
 
 `chore/record-git-revision` records code origin in every evaluation family. See

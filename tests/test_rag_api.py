@@ -114,7 +114,9 @@ def rag_api(tmp_path: Path) -> Iterator[dict[str, Any]]:
         }
 
 
-def register(context, *, provider_type="mock", credential=None, defaults=None):
+def register(
+    context, *, provider_type="mock", credential=None, defaults=None, suite_bytes=None
+):
     client = context["client"]
     endpoint_payload = {
         "name": f"{provider_type}-endpoint",
@@ -137,7 +139,13 @@ def register(context, *, provider_type="mock", credential=None, defaults=None):
     dataset = client.post(
         "/api/v1/datasets/upload",
         data={"name": f"policy-qa-{provider_type}", "file_format": "rag_json"},
-        files={"file": ("suite.json", SUITE.read_bytes(), "application/json")},
+        files={
+            "file": (
+                "suite.json",
+                suite_bytes if suite_bytes is not None else SUITE.read_bytes(),
+                "application/json",
+            )
+        },
     ).json()
     return model["id"], dataset["id"]
 
@@ -196,7 +204,9 @@ def test_synthetic_bm25_run_end_to_end(rag_api, fake_embeddings):
         "q-gift-card",
     ]
     assert sum(not row["answerable"] for row in results) == 1
+    assert all(row["scenario_type"] is None for row in results)
     assert all(row["context_chunk_ids"] for row in results[:4])
+    assert list(run["summary"]["by_scenario_type"]) == ["untyped"]
 
     persisted = rag_api["registry"].runs.get_by_id(queued["id"])
     artifacts = Path(persisted.artifact_directory)
@@ -395,3 +405,35 @@ def test_worker_drains_a_queued_rag_run(rag_api):
     assert rag_api["client"].get(f"/api/v1/runs/{rag_id}").json()["status"] == (
         "completed"
     )
+
+
+def test_scenario_types_reach_results_and_summary(rag_api):
+    suite = json.loads(SUITE.read_text(encoding="utf-8"))
+    for scenario in suite["scenarios"]:
+        scenario["scenario_type"] = (
+            "single_hop"
+            if scenario.get("answerable", True)
+            else "unanswerable_near_miss"
+        )
+    model_id, dataset_id = register(rag_api, suite_bytes=json.dumps(suite).encode())
+    run_id = submit(rag_api, model_id, dataset_id).json()["id"]
+    assert work(rag_api) is True
+
+    client = rag_api["client"]
+    results = client.get(f"/api/v1/rag-runs/{run_id}/results").json()
+    assert {row["query_id"]: row["scenario_type"] for row in results} == {
+        "q-refund": "single_hop",
+        "q-shipping": "single_hop",
+        "q-warranty": "single_hop",
+        "q-password": "single_hop",
+        "q-gift-card": "unanswerable_near_miss",
+    }
+    summary = client.get(f"/api/v1/runs/{run_id}").json()["summary"]
+    assert summary["summary_schema_version"] == 3
+    assert summary["abstention_attempted"]["denominator"] == 1
+    assert summary["answer_contains_reference"]["denominator"] == 4
+    groups = summary["by_scenario_type"]
+    assert list(groups) == ["single_hop", "unanswerable_near_miss"]
+    assert groups["unanswerable_near_miss"]["unanswerable_abstention"][
+        "denominator"
+    ] == 1

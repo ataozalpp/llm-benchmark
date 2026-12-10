@@ -271,11 +271,13 @@ def sentinel_suite() -> bytes:
                 "text": f"{QUERY_TEXT} How long is the refund period?",
                 "reference_answers": [f"{GOLD_ANSWER} days"],
                 "relevant_chunk_ids": [GOLD_EVIDENCE],
+                "scenario_type": "single_hop",
             },
             {
                 "query_id": "q-gift",
                 "text": f"{UNANSWERABLE_QUERY} Can gift cards be exchanged?",
                 "answerable": False,
+                "scenario_type": "unanswerable_out_of_scope",
             },
         ],
     }
@@ -291,9 +293,20 @@ def test_gold_and_text_never_reach_the_trace(tmp_path):
     # the gold chunk and cites the gold evidence ID in results.jsonl.
     assert GOLD_ANSWER in results_text
     assert GOLD_EVIDENCE in results_text
+    # Scenario types are written to results rows only.
+    assert '"scenario_type": "single_hop"' in results_text
+    assert '"scenario_type": "unanswerable_out_of_scope"' in results_text
     for sentinel in (GOLD_ANSWER, GOLD_EVIDENCE, QUERY_TEXT, CONTEXT_TEXT, UNANSWERABLE_QUERY):
         assert sentinel not in trace_text
-    for forbidden in ("reference_answers", "relevant_chunk_ids", "answerable", "citations"):
+    for forbidden in (
+        "reference_answers",
+        "relevant_chunk_ids",
+        "answerable",
+        "citations",
+        "scenario_type",
+        "single_hop",
+        "unanswerable_out_of_scope",
+    ):
         assert forbidden not in trace_text
 
 

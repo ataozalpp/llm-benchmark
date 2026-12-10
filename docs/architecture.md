@@ -1581,6 +1581,7 @@ runs share `benchmark_runs` with multiple-choice runs through
 `task_type`; the worker's `TaskTypeDispatcher` routes a claimed run to
 `BenchmarkApplicationService` or `rag/application.py:RagApplicationService`.
 RAG case results live in `rag_case_results`, separate from the MCQ-shaped
-`sample_results`. The strict comparison service accepts multiple-choice runs
+`sample_results`; answerability and the optional `scenario_type` are copied
+from the verified suite. The strict comparison service accepts multiple-choice runs
 only. The API package still does not import SQLAlchemy or ORM models. See
 [RAG](rag.md#api-and-worker-runs).

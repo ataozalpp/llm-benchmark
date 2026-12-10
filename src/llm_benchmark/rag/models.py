@@ -5,6 +5,21 @@ from dataclasses import dataclass
 
 from ..retrieval.models import Chunk, RetrievalQuery
 
+# Optional per-scenario label for the summary breakdown. Canonical order is the
+# order of the per-type breakdown; unanswerable_* types require answerable=False.
+SCENARIO_TYPES = (
+    "single_hop",
+    "multi_hop",
+    "numeric",
+    "conflict_temporal",
+    "distractor",
+    "injection",
+    "unanswerable_near_miss",
+    "unanswerable_out_of_scope",
+)
+# Summary group for scenarios without a type; never a valid scenario_type.
+UNTYPED_LABEL = "untyped"
+
 
 def _require_text(value: object, label: str) -> None:
     if not isinstance(value, str) or not value.strip():
@@ -28,6 +43,7 @@ class RagScenario:
     reference_answers: tuple[str, ...]
     relevant_chunk_ids: frozenset[str]
     answerable: bool = True
+    scenario_type: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.query, RetrievalQuery):
@@ -35,6 +51,12 @@ class RagScenario:
 
         if type(self.answerable) is not bool:
             raise TypeError("answerable must be a boolean.")
+
+        if self.scenario_type is not None:
+            if self.scenario_type not in SCENARIO_TYPES:
+                raise ValueError("Unknown scenario type.")
+            if self.scenario_type.startswith("unanswerable_") == self.answerable:
+                raise ValueError("Scenario type contradicts answerability.")
 
         if not isinstance(self.reference_answers, tuple):
             raise TypeError("Reference answers must be a tuple.")

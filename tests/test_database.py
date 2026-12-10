@@ -32,7 +32,7 @@ EXPECTED_TABLES = {
     "sample_results",
     "rag_case_results",
 }
-HEAD_REVISION = "20261110_0002"
+HEAD_REVISION = "20261209_0003"
 
 
 def sqlite_url(path: Path) -> str:
@@ -408,5 +408,96 @@ def test_downgrade_removes_rag_runs_and_restores_seed(tmp_path: Path) -> None:
         assert "rag_case_results" not in inspector.get_table_names()
         with engine.connect() as connection:
             assert connection.scalar(text("SELECT COUNT(*) FROM benchmark_runs")) == 0
+    finally:
+        engine.dispose()
+
+
+def _insert_rag_case(engine, columns: str = "", values: str = "") -> None:
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO provider_endpoints (name, provider_type, base_url) "
+                "VALUES ('e', 'mock', 'http://localhost')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO models (name, model_identifier, endpoint_id, "
+                "reasoning_policy, capabilities_json, "
+                "default_generation_config_json, metadata_json) "
+                "VALUES ('m', 'm', 1, 'unsupported', '{}', '{}', '{}')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO datasets (name, source_type, source_uri, split, "
+                "task_type, adapter_type, metadata_json) VALUES "
+                "('d', 'local', 'x', 'test', 'rag', 'a', '{}')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO benchmark_runs (experiment_name, task_type, model_id, "
+                "dataset_id, resolved_config_json, config_hash, seed, "
+                "sample_count, artifact_directory) "
+                "VALUES ('x', 'rag', 1, 1, '{}', 'h', NULL, 1, 'o')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO rag_case_results (run_id, query_id, answerable, status, "
+                f"retrieved_chunk_ids, context_chunk_ids{columns}) "
+                f"VALUES (1, 'q1', 1, 'completed', '[]', '[]'{values})"
+            )
+        )
+
+
+def test_scenario_type_migration_upgrade_downgrade_reupgrade(tmp_path: Path) -> None:
+    database_url = sqlite_url(tmp_path / "scenario-type.sqlite")
+    config = alembic_config(database_url)
+    command.upgrade(config, "20261110_0002")
+
+    engine = create_db_engine(database_url)
+    _insert_rag_case(engine)
+    engine.dispose()
+
+    # Existing rows survive the upgrade without a type.
+    command.upgrade(config, "head")
+    engine = create_db_engine(database_url)
+    try:
+        columns = {
+            item["name"]: item
+            for item in inspect(engine).get_columns("rag_case_results")
+        }
+        assert columns["scenario_type"]["nullable"] is True
+        with engine.begin() as connection:
+            assert connection.execute(
+                text("SELECT query_id, scenario_type FROM rag_case_results")
+            ).all() == [("q1", None)]
+            connection.execute(
+                text("UPDATE rag_case_results SET scenario_type = 'multi_hop'")
+            )
+    finally:
+        engine.dispose()
+
+    command.downgrade(config, "20261110_0002")
+    engine = create_db_engine(database_url)
+    try:
+        columns = {
+            item["name"] for item in inspect(engine).get_columns("rag_case_results")
+        }
+        assert "scenario_type" not in columns
+        with engine.connect() as connection:
+            assert connection.scalar(text("SELECT COUNT(*) FROM rag_case_results")) == 1
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "head")
+    engine = create_db_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            assert connection.execute(
+                text("SELECT scenario_type FROM rag_case_results")
+            ).all() == [(None,)]
     finally:
         engine.dispose()

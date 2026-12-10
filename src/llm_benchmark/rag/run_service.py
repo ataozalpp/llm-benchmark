@@ -25,6 +25,10 @@ from .reporting import summarize_rag
 from .run_config import LoadedRagRunConfig
 from .suite import run_rag_suite
 
+# Version 2: results rows carry scenario_type and the summary adds
+# by_scenario_type. Neither is part of the run identity.
+ARTIFACT_SCHEMA_VERSION = 2
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -115,7 +119,7 @@ def execute_rag_benchmark(
     run_id = uuid4().hex
     manifest = {
         **identity,
-        "artifact_schema_version": 1,
+        "artifact_schema_version": ARTIFACT_SCHEMA_VERSION,
         "run_id": run_id,
         "suite_id": dataset.suite_id,
         "retriever_profile": asdict(profile),
@@ -135,6 +139,11 @@ def execute_rag_benchmark(
     trace: JsonlTraceRecorder | None = None
     embedder = None
     rows: list[dict[str, object]] = []
+    # Labels are attached to result rows here only; generation requests and
+    # trace payloads are built without them.
+    scenario_types = {
+        item.query.query_id: item.scenario_type for item in dataset.scenarios
+    }
     trace_model = config.model.model_id if config.model is not None else None
 
     def update_embedding_statistics():
@@ -153,6 +162,7 @@ def execute_rag_benchmark(
         row = serialize_rag_case(
             case,
             run_id=run_id,
+            scenario_type=scenario_types[case.result.query_id],
             retrieval_latency_ms=case.retrieval_latency_ms,
             generation_latency_ms=case.generation_latency_ms,
         )

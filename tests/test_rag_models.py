@@ -3,6 +3,7 @@ from dataclasses import asdict
 import pytest
 
 from llm_benchmark.rag.models import (
+    SCENARIO_TYPES,
     RagAnswer,
     RagContext,
     RagGenerationRequest,
@@ -107,3 +108,48 @@ def test_scenario_rejects_non_tuple_reference_answers(answers):
             reference_answers=answers,
             relevant_chunk_ids=frozenset({"refund"}),
         )
+
+
+@pytest.mark.parametrize("scenario_type", SCENARIO_TYPES)
+def test_scenario_type_must_match_answerability(scenario_type):
+    answerable = not scenario_type.startswith("unanswerable_")
+    gold = {
+        "reference_answers": ("30 days",) if answerable else (),
+        "relevant_chunk_ids": frozenset({"refund"}) if answerable else frozenset(),
+    }
+    scenario = RagScenario(
+        query=query(), answerable=answerable, scenario_type=scenario_type, **gold
+    )
+    assert scenario.scenario_type == scenario_type
+
+    flipped = {
+        "reference_answers": () if answerable else ("30 days",),
+        "relevant_chunk_ids": frozenset() if answerable else frozenset({"refund"}),
+    }
+    with pytest.raises(ValueError, match="contradicts answerability"):
+        RagScenario(
+            query=query(),
+            answerable=not answerable,
+            scenario_type=scenario_type,
+            **flipped,
+        )
+
+
+def test_unknown_scenario_type_is_rejected():
+    with pytest.raises(ValueError, match="Unknown scenario type"):
+        RagScenario(
+            query=query(),
+            reference_answers=("30 days",),
+            relevant_chunk_ids=frozenset({"refund"}),
+            scenario_type="untyped",
+        )
+
+
+def test_dataset_literal_matches_scenario_types():
+    from typing import get_args
+
+    from llm_benchmark.rag.dataset import _RagScenario
+
+    annotation = _RagScenario.model_fields["scenario_type"].annotation
+    literal = next(arg for arg in get_args(annotation) if arg is not type(None))
+    assert get_args(literal) == SCENARIO_TYPES

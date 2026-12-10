@@ -74,8 +74,9 @@ def run_rag_suite(
     """Run every scenario; optionally report metadata-only trace events.
 
     Trace payloads are built from the ranking, the context sizes and the case
-    result only. Gold answers, gold evidence IDs, answerability, query text,
-    context text and answer text are never passed to ``on_trace_event``.
+    result only. Gold answers, gold evidence IDs, answerability, scenario type,
+    query text, context text and answer text are never passed to
+    ``on_trace_event``.
     ``clock`` defaults to ``time.perf_counter`` and times only
     ``retriever.retrieve`` and ``provider.generate``.
     """

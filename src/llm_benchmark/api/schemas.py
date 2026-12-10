@@ -410,6 +410,7 @@ class RagCaseResultResponse(StrictSchema):
     run_id: int
     query_id: str
     answerable: bool
+    scenario_type: str | None
     status: str
     failure_code: str | None
     retrieved_chunk_ids: list[str]

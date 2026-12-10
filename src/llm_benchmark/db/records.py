@@ -111,6 +111,7 @@ class RagCaseResultCreate(BaseModel):
 
     query_id: str
     answerable: bool
+    scenario_type: str | None = None
     status: str
     failure_code: str | None = None
     retrieved_chunk_ids: list[str]

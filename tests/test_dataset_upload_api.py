@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -630,9 +631,30 @@ def test_upload_rag_suite_registers_rag_dataset(
     assert storage.verify(payload["source_uri"], payload["checksum"]).is_file()
 
 
+def _labelled_rag_suite(*, mixed: bool = False, unknown: bool = False) -> bytes:
+    suite = json.loads(RAG_SUITE.read_text(encoding="utf-8"))
+    for scenario in suite["scenarios"]:
+        scenario["scenario_type"] = (
+            "single_hop"
+            if scenario.get("answerable", True)
+            else "unanswerable_out_of_scope"
+        )
+    if mixed:
+        del suite["scenarios"][0]["scenario_type"]
+    if unknown:
+        suite["scenarios"][0]["scenario_type"] = "trick_question"
+    return json.dumps(suite).encode("utf-8")
+
+
 @pytest.mark.parametrize(
     "content",
-    [b'{"schema_version": 1}', b"not json", b'{"schema_version": 2, "suite_id": "x"}'],
+    [
+        b'{"schema_version": 1}',
+        b"not json",
+        b'{"schema_version": 2, "suite_id": "x"}',
+        _labelled_rag_suite(mixed=True),
+        _labelled_rag_suite(unknown=True),
+    ],
 )
 def test_invalid_rag_suite_is_rejected_and_not_stored(
     upload_api_client: tuple[TestClient, Path], content: bytes

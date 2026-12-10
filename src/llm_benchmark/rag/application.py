@@ -30,6 +30,7 @@ from ..db.records import (
 )
 from ..reproducibility import canonical_hash
 from .dataset import load_rag_dataset
+from .models import RagScenario
 from .run_config import LoadedRagRunConfig, RagRunConfig
 from .run_resolution import ResolvedRagRun, validate_registrations
 from .run_service import RagPipelineExecution, execute_rag_benchmark
@@ -128,15 +129,17 @@ class RagApplicationService:
             _validate_identity(config, endpoint, model, dataset)
 
             suite_path = self._storage.verify(dataset.source_uri, dataset.checksum)
-            answerable = {
-                scenario.query.query_id: scenario.answerable
+            # Answerability and scenario type come from the verified suite,
+            # not from the result rows.
+            scenarios = {
+                scenario.query.query_id: scenario
                 for scenario in load_rag_dataset(suite_path).scenarios
             }
             execution = self._executor(
                 LoadedRagRunConfig(config, suite_path, Path(config.output_dir))
             )
             cases = self._rag_cases.add_many(
-                run.id, [_to_case(row, answerable) for row in execution.rows]
+                run.id, [_to_case(row, scenarios) for row in execution.rows]
             )
             run = self._runs.transition_status(
                 run.id,
@@ -193,11 +196,15 @@ def _validate_identity(
         )
 
 
-def _to_case(row: dict[str, object], answerable: dict[str, bool]) -> RagCaseResultCreate:
+def _to_case(
+    row: dict[str, object], scenarios: dict[str, RagScenario]
+) -> RagCaseResultCreate:
     response = row.get("response") or {}
+    scenario = scenarios[row["query_id"]]
     return RagCaseResultCreate(
         query_id=row["query_id"],
-        answerable=answerable[row["query_id"]],
+        answerable=scenario.answerable,
+        scenario_type=scenario.scenario_type,
         status=row["status"],
         failure_code=row.get("failure_code"),
         retrieved_chunk_ids=list(row["retrieved_chunk_ids"]),

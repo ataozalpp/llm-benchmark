@@ -271,6 +271,8 @@ class RagCaseResult(Base):
     )
     query_id: Mapped[str] = mapped_column(String(512), nullable=False)
     answerable: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    # Suite label; NULL for unlabelled suites and rows created before 0003.
+    scenario_type: Mapped[str | None] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(64), nullable=False)
     failure_code: Mapped[str | None] = mapped_column(String(64))
     retrieved_chunk_ids: Mapped[list[str]] = mapped_column(JSON, nullable=False)

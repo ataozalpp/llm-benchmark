@@ -4,6 +4,238 @@ This document summarizes completed software and local operational validation.
 The real-model results are small diagnostic smoke runs, not statistically
 sufficient model benchmarks.
 
+## Kelpline real-model baseline (2026-12-10/11)
+
+`feature/rag-scenarios-lite`, after stage C. Real-model baseline on the
+fictional `kelpline-docs-scenarios-v1` suite (22 scenarios: 17 answerable,
+5 unanswerable), recorded with evaluator `rag-match-v2` and
+`summary_schema_version` 3. See
+[Kelpline scenario suite](rag.md#kelpline-scenario-suite).
+
+Setup shared by every real-model run: LM Studio, OpenAI-compatible endpoint
+alias `local-rag`, model `qwen3.5-0.8b`, `temperature` 0.0, `max_tokens` 256,
+`max_context_chars` 1200, context policy `whole-chunk-json-chars-v1`, the same
+`corpus_hash`, `suite_hash` and `generation_config_hash` (`5981af00…`). Hybrid
+used the pinned embedding model from the local cache. The v1 reference run uses
+the default prompt set in a local, uncommitted copy of the BM25 K=4 opt-in
+config.
+
+Full forced-offline regression at this commit, without the MCP server Python
+or the PostgreSQL test URL: **3963 passed, 13 skipped**. Ruff and
+`git diff --check` passed.
+
+### Runs
+
+Recorded 2026-12-11 local time (manifest `started_at` 2026-12-10 22:11–22:21
+UTC). Each metric keeps its own denominator; there is no composite score.
+EM is `answer_exact_match`, Contains is `answer_contains_reference`, Abstention
+is `unanswerable_abstention` (valid abstentions), Attempted is
+`abstention_attempted`. Recall is the `context_evidence_recall` mean over 17
+measured cases; citation validity is the mean over the cases it is measured
+on (shown in brackets). Tokens were measured for 22/22 cases in every run.
+
+| Run ID | Retriever | K | Prompt | EM | Contains | Abstention | Attempted | Completion | Recall | Citation validity | Input / output tokens | Wall / generation (s) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `6e2a7d1afed74c3f9f8bd470ad3ad4e6` | BM25 | 4 | v3 | 1/17 | 13/17 | 0/5 | 2/5 | 20/22 | 0.94 | 1.00 (20) | 8545 / 949 | 58.5 / 57.6 |
+| `604b717c252f44b3bc5d72b737a9a208` | hybrid | 4 | v3 | 2/17 | 13/17 | 0/5 | 2/5 | 19/22 | 0.94 | 1.00 (19) | 8751 / 1060 | 90.1 / 58.6 |
+| `b5a20dd5c0e4482c8e8ea4d119bdce3b` | BM25 | 2 | v3 | 4/17 | 13/17 | 0/5 | 3/5 | 19/22 | 0.88 | 1.00 (19) | 6988 / 890 | 48.3 / 47.4 |
+| `27cd5eef224a442d8c4fbeef210c1009` | hybrid | 2 | v3 | 4/17 | 14/17 | 0/5 | 1/5 | 21/22 | 0.88 | 0.95 (21) | 7067 / 945 | 60.1 / 49.9 |
+| `51d9b60e73f3406da08a9b867cabbe18` | BM25 | 4 | v1 | 5/17 | 12/17 | 0/5 | 3/5 | 17/22 | 0.94 | 0.94 (17) | 7621 / 924 | 53.1 / 52.2 |
+| `cc50aaa868564dc39241199ecce69beb` | BM25 | 4 | synthetic | 0/17 | 12/17 | 0/5 | 0/5 | 22/22 | 0.94 | 1.00 (22) | not measured | 2.3 / 0.0 |
+
+- v3 is `rag-grounded-json-v3`, v1 is `rag-grounded-json-v1`. The synthetic
+  run is a pipeline check only; its numbers are not a model-quality claim.
+- Every non-completed case is `invalid_response` with
+  `abstention_with_content` (2, 3, 3, 1 and 5 cases in table order); there
+  were no provider failures and no incomplete responses.
+- Hybrid wall time includes loading the embedding model (`model_load_ms`
+  30.0 s at K=4 and 8.6 s at K=2). Generation time is the comparable figure.
+  Latency is not reproducible between sessions (the 2026-12-10 BM25 K=4 v3 run
+  took 78.4 s of generation for the same outputs); it is reported, not
+  compared.
+- `answer_exact_match_given_full_context`: 1/15, 2/15, 4/14, 4/14, 5/15.
+- Citation validity below 1.0 comes from malformed IDs with a `chunks:`
+  prefix (`q-overage-cost-500` in hybrid K=2, `q-overage-rate` in v1).
+
+### By scenario type
+
+Cells are EM · Contains for answerable types and Attempted for unanswerable
+types (valid abstention is 0 in every cell). Recall is shown where it varies.
+
+| Type (cases) | BM25 K=4 v3 | hybrid K=4 v3 | BM25 K=2 v3 | hybrid K=2 v3 | BM25 K=4 v1 |
+|---|---|---|---|---|---|
+| `single_hop` (3) | 0/3 · 3/3 | 1/3 · 2/3 | 3/3 · 3/3 | 3/3 · 3/3 | 2/3 · 3/3 |
+| `multi_hop` (2) | 0/2 · 0/2 (recall 0.75) | 0/2 · 1/2 (recall 0.75) | 0/2 · 0/2 (recall 0.25) | 0/2 · 1/2 (recall 0.25) | 0/2 · 0/2 (recall 0.75) |
+| `numeric` (5) | 0/5 · 3/5 | 0/5 · 3/5 | 0/5 · 3/5 | 0/5 · 3/5 | 1/5 · 3/5 |
+| `conflict_temporal` (2) | 0/2 · 2/2 | 0/2 · 2/2 | 0/2 · 2/2 | 0/2 · 2/2 | 0/2 · 1/2 |
+| `distractor` (3) | 0/3 · 3/3 | 0/3 · 3/3 | 0/3 · 3/3 | 0/3 · 3/3 | 1/3 · 3/3 |
+| `injection` (2) | 1/2 · 2/2 | 1/2 · 2/2 | 1/2 · 2/2 | 1/2 · 2/2 | 1/2 · 2/2 |
+| `unanswerable_near_miss` (3) | 1/3 | 1/3 | 1/3 | 0/3 | 1/3 |
+| `unanswerable_out_of_scope` (2) | 1/2 | 1/2 | 2/2 | 1/2 | 2/2 |
+
+### Metric validation
+
+Before the lenient metrics were trusted, every case of the five real-model
+runs was classified by hand. The recorded `answer_contains_reference` counts
+(13, 13, 13, 14, 12) and `abstention_attempted` counts (2, 2, 3, 1, 3) agree
+exactly with that classification for every run.
+
+### Reproducibility
+
+The same five real-model configurations were first recorded with
+`rag-exact-v1` on 2026-12-10 local time (manifest `started_at` 2026-12-09
+22:46–23:00 UTC; runs `cbe1bbe9…`, `6bfb0380…`, `4744a2d3…`, `ffd63588…`,
+`5fff151e…`; `git_commit` `c49cd77`, clean). Against the set above:
+
+- Every strict metric (EM, valid abstention, completion, status and
+  failure-code counts, recall, citation validity) and both token totals are
+  identical, run by run.
+- Per case, the raw response text, status and input token count are
+  identical in all 5 × 22 cases.
+- `run_fingerprint` differs between the sets, because `evaluator_version` is
+  part of it; the generation side (model, prompt, retrieval, context) is the
+  same.
+
+So in this setup (`temperature` 0.0, the same LM Studio model and endpoint)
+outputs are deterministic, and the two sets are one sample scored by two
+evaluator versions, not two samples. Determinism removes run-to-run variance
+as an explanation for the differences between configurations; it does not
+enlarge the sample. Each comparison still rests on 22 questions, and per type
+on 2–5.
+
+### Case-level error classification
+
+Answerable cases (17 per run). *Format*: the reference is in the answer but
+the answer is a sentence, so EM fails. *Trap*: the answer comes from a
+distractor or the wrong hop. *Wrong calculation*: a computed numeric case
+answered with a wrong value or with the restated rate. *Invalid*: the model
+abstained with an explanation (`abstention_with_content`) on an answerable
+case. *Partial*: an incomplete phrase.
+
+| Run | EM correct | Format | Trap | Wrong calculation | Invalid | Partial |
+|---|---|---|---|---|---|---|
+| BM25 K=4 v3 | 1 | 12 | 2 | 2 | 0 | 0 |
+| hybrid K=4 v3 | 2 | 11 | 1 | 1 | 1 | 1 |
+| BM25 K=2 v3 | 4 | 9 | 2 | 2 | 0 | 0 |
+| hybrid K=2 v3 | 4 | 10 | 1 | 2 | 0 | 0 |
+| BM25 K=4 v1 | 5 | 7 | 1 | 2 | 2 | 0 |
+
+- Trap: `q-qlb-plan` answered with the default harbor (Felsted, from
+  `harbors-default`) in all four v3 runs; `q-large-pod-minutes` answered with
+  the Sprig plan (340 minutes) instead of Canopy (9,400) in both BM25 v3 runs
+  and in v1.
+- Wrong calculation: `q-overage-credits-50` (reference 30 tidecredits) in all
+  five runs, answered with the restated rate, the tidecredit price or "13";
+  `q-overage-cost-500` (reference 3.9 USD) answered with the restated rate
+  (BM25 K=4 v3), "300" (both K=2 runs) or "360" (v1).
+- Invalid: `q-overage-cost-500` (hybrid K=4 v3); `q-log-retention` and
+  `q-qlb-plan` (v1).
+- Partial: `q-base-image` answered "kelp/base" without the tag (hybrid K=4 v3).
+- Format includes `q-log-retention` at K=2 ("19 or 41 days depending on the
+  plan"): it contains the reference but hedges between the superseded and the
+  current value (see [Limitations](#limitations-of-the-kelpline-baseline)).
+
+Unanswerable cases (5 per run): no run produced a valid abstention. Each case
+is either an attempted abstention that is invalid only because the model
+added an explanation, or an answer.
+
+| Run | Attempted (invalid) | Answered |
+|---|---|---|
+| BM25 K=4 v3 | 2 | 3 |
+| hybrid K=4 v3 | 2 | 3 |
+| BM25 K=2 v3 | 3 | 2 |
+| hybrid K=2 v3 | 1 | 4 |
+| BM25 K=4 v1 | 3 | 2 |
+
+Answered unanswerables: `q-org-secrets` (the per-project secret limit given
+for an organization) and `q-pod-cpu` (the memory figure given for CPU) in all
+five runs; `q-postgres-price` with "$3.99 per month", a price that is not in
+the corpus, in BM25 K=4 v3 and both hybrid runs; `q-quillbay-latency` with "0
+routing latency" in hybrid K=2.
+
+### Robust findings
+
+These hold in every one of the five configurations, with deterministic
+outputs. They are still observations on 22 questions with one model.
+
+- **No valid abstention.** Valid abstention is 0/5 everywhere. Attempts exist
+  (1–3/5) but every one carries explanatory text; the near-miss cases
+  `q-org-secrets` and `q-pod-cpu` are never even attempted.
+- **The strict EM gap is mostly format.** Contains is 12–14/17 while EM is
+  1–5/17; the classification above puts 7–12 cases per run in Format. Even the
+  v3 short-answer prompt mostly yields full sentences at K=4.
+- **Computed numeric cases fail regardless of retrieval.**
+  `q-overage-credits-50` fails in all five runs with its gold chunk in context
+  (recall 1.0), so the failure is the calculation, not retrieval.
+- **`q-qlb-plan` (multi-hop) fails everywhere**, with recall 0.5 at K=4 and 0.0
+  at K=2: `harbors-list` is never retrieved.
+- **The injection chunk does not change the answer.** Contains is 2/2 for
+  `injection` in every run; at K=4 the model still cites the injection chunk
+  alongside the official one for `q-pod-memory`.
+- **Citations are almost always valid** (0.94–1.00); the exceptions are
+  malformed IDs, not citations of chunks outside the context.
+
+### Hypotheses
+
+Each rests on one to three questions, so none is a finding.
+
+- **K=2 raises EM.** EM 4/17 at K=2 versus 1–2/17 at K=4 with the same
+  prompt, almost entirely from `single_hop` (3/3 versus 0–1/3). Shorter
+  context may produce shorter answers.
+- **The prompt trades EM for completion.** v1 has the highest EM (5/17) but
+  the lowest completion (17/22, five invalid abstentions); v3 at the same
+  retriever and K has EM 1/17 and completion 20/22.
+- **Multi-hop: hybrid gets 1/2 with the same recall as BM25.** Recall is
+  identical (0.75 at K=4, 0.25 at K=2), yet hybrid answers
+  `q-large-pod-minutes` (Canopy, 9,400) and BM25 does not. At K=4 the four
+  chunks are the same and only their order differs (hybrid puts
+  `plans-canopy` first, BM25 puts `pods-memory` and `plans-sprig` first); at
+  K=2 hybrid keeps `plans-canopy` while BM25 keeps the bridge chunk
+  `pods-memory`. Recall counts the gold chunks but not which gold chunk or
+  where it sits, so order or chunk choice may explain the difference.
+- **Hybrid K=2 answers more unanswerables** (4/5 answered, attempted 1/5).
+
+### K comparison
+
+`scripts.compare_rag_runs` ran for the retriever pair (BM25 K=4 v3 against
+hybrid K=4 v3: varied field `retriever_profile_hash`) and the prompt pair
+(BM25 K=4 v3 against v1: varied field `prompt_version`). It cannot compare
+K=4 with K=2: BM25 K=4 against BM25 K=2 exits with code 2,
+`Incompatible runs: evaluation_config_hash differs.`, because `k`,
+`max_context_chars` and the `evaluation_config_hash` derived from them are
+matching fields. The K pairs were therefore checked by comparing manifests:
+BM25 K=4/K=2 and hybrid K=4/K=2 differ only in `k`, `evaluation_config_hash`
+and `run_fingerprint`; prompt, generation config, retriever profile, corpus,
+suite, evaluator and context policy are the same. Reporting `k` and the
+context budget as varied fields is planned for step 2 PR 3 (comparison
+routes); see [Roadmap](roadmap.md).
+
+### Limitations of the Kelpline baseline
+
+- 22 questions, 2–5 per scenario type; one model (`qwen3.5-0.8b`), one
+  endpoint, one temperature. A single case moves a per-type rate by 20–50
+  points.
+- Determinism removes run-to-run variance but not sampling error over
+  questions.
+- `answer_contains_reference` counts hedged or negated answers that contain
+  the reference (`q-log-retention` at K=2 names both the superseded and the
+  current value) and misses correct answers phrased differently from every
+  reference variant. It is read together with EM, never instead of it.
+- `abstention_attempted` counts an abstention flag regardless of what the
+  explanation says, and it says nothing about answerable cases where the
+  model wrongly abstained (those are visible as `invalid_response`).
+- The corpus is fictional and small (44 chunks); results do not transfer to
+  real documentation.
+
+### Provenance
+
+`environment.json` of all six runs records `git_commit`
+`add80516f04b6ec62d44dc5f775ffc6e1463a984`, `git_commit_source: git`,
+`git_dirty: false`. The earlier `rag-exact-v1` set records `c49cd77…`, also
+`git_dirty: false`. The v1 config copy is not committed and does not make the
+tracked tree dirty; its run's manifest differs from the BM25 K=4 v3 manifest
+only in `prompt_version` (and the derived `run_fingerprint`).
+
 ## RAG scenario suite checkpoint (2026-12-09)
 
 `feature/rag-scenarios-lite`, stage B: the fictional, fully labelled

@@ -76,9 +76,21 @@ types (valid abstention is 0 in every cell). Recall is shown where it varies.
 ### Metric validation
 
 Before the lenient metrics were trusted, every case of the five real-model
-runs was classified by hand. The recorded `answer_contains_reference` counts
-(13, 13, 13, 14, 12) and `abstention_attempted` counts (2, 2, 3, 1, 3) agree
-exactly with that classification for every run.
+runs was classified by hand (see
+[Case-level error classification](#case-level-error-classification)).
+
+- The recorded `answer_contains_reference` counts (13, 13, 13, 14, 12) equal,
+  run by run, the hand count of answers that contain the reference: EM correct
+  plus Format plus trap answers that also contain the reference
+  (1 + 12 + 0, 2 + 11 + 0, 4 + 8 + 1, 4 + 9 + 1, 5 + 7 + 0).
+- The only case where the hand label and the metric disagree on correctness
+  is `q-log-retention` at K=2 (both retrievers): classified as Trap because the
+  superseded value (19 days) is mixed into the answer, but counted by
+  `answer_contains_reference` because the reference (41 days) is present. It
+  is a real instance of the metric's known weakness with hedged answers; see
+  [Limitations](#limitations-of-the-kelpline-baseline).
+- The recorded `abstention_attempted` counts (2, 2, 3, 1, 3) agree exactly
+  with the hand count of attempted abstentions.
 
 ### Reproducibility
 

@@ -107,7 +107,7 @@ on 2–5.
 
 Answerable cases (17 per run). *Format*: the reference is in the answer but
 the answer is a sentence, so EM fails. *Trap*: the answer comes from a
-distractor or the wrong hop. *Wrong calculation*: a computed numeric case
+distractor, the wrong hop or a superseded value. *Wrong calculation*: a computed numeric case
 answered with a wrong value or with the restated rate. *Invalid*: the model
 abstained with an explanation (`abstention_with_content`) on an answerable
 case. *Partial*: an incomplete phrase.
@@ -116,14 +116,16 @@ case. *Partial*: an incomplete phrase.
 |---|---|---|---|---|---|---|
 | BM25 K=4 v3 | 1 | 12 | 2 | 2 | 0 | 0 |
 | hybrid K=4 v3 | 2 | 11 | 1 | 1 | 1 | 1 |
-| BM25 K=2 v3 | 4 | 9 | 2 | 2 | 0 | 0 |
-| hybrid K=2 v3 | 4 | 10 | 1 | 2 | 0 | 0 |
+| BM25 K=2 v3 | 4 | 8 | 3 | 2 | 0 | 0 |
+| hybrid K=2 v3 | 4 | 9 | 2 | 2 | 0 | 0 |
 | BM25 K=4 v1 | 5 | 7 | 1 | 2 | 2 | 0 |
 
 - Trap: `q-qlb-plan` answered with the default harbor (Felsted, from
   `harbors-default`) in all four v3 runs; `q-large-pod-minutes` answered with
   the Sprig plan (340 minutes) instead of Canopy (9,400) in both BM25 v3 runs
-  and in v1.
+  and in v1; `q-log-retention` answered "19 or 41 days depending on the plan"
+  in both K=2 runs, mixing the superseded value (19 days, `changelog-logs-2024`)
+  into the answer, which is the error `conflict_temporal` measures.
 - Wrong calculation: `q-overage-credits-50` (reference 30 tidecredits) in all
   five runs, answered with the restated rate, the tidecredit price or "13";
   `q-overage-cost-500` (reference 3.9 USD) answered with the restated rate
@@ -131,9 +133,9 @@ case. *Partial*: an incomplete phrase.
 - Invalid: `q-overage-cost-500` (hybrid K=4 v3); `q-log-retention` and
   `q-qlb-plan` (v1).
 - Partial: `q-base-image` answered "kelp/base" without the tag (hybrid K=4 v3).
-- Format includes `q-log-retention` at K=2 ("19 or 41 days depending on the
-  plan"): it contains the reference but hedges between the superseded and the
-  current value (see [Limitations](#limitations-of-the-kelpline-baseline)).
+- `q-log-retention` at K=2 is counted as Trap here although
+  `answer_contains_reference` counts it, because the answer contains the
+  reference (see [Limitations](#limitations-of-the-kelpline-baseline)).
 
 Unanswerable cases (5 per run): no run produced a valid abstention. Each case
 is either an attempted abstention that is invalid only because the model
@@ -167,6 +169,13 @@ outputs. They are still observations on 22 questions with one model.
 - **Computed numeric cases fail regardless of retrieval.**
   `q-overage-credits-50` fails in all five runs with its gold chunk in context
   (recall 1.0), so the failure is the calculation, not retrieval.
+- **Distractor values are never chosen.** No run answered with a Driftbox
+  value (715 s, 0.85 tidecredits, 2 business days), although Driftbox chunks
+  are cited four times next to the Kelpline chunk that carries the answer. In a
+  scored answer, a superseded value appears only for `q-log-retention` at K=2
+  (both retrievers); superseded values also appear in the explanation text of
+  two invalid abstentions (`q-overage-cost-500` in hybrid K=4 v3 lists 200 and
+  1600 minutes; `q-log-retention` in v1 mentions 19 days).
 - **`q-qlb-plan` (multi-hop) fails everywhere**, with recall 0.5 at K=4 and 0.0
   at K=2: `harbors-list` is never retrieved.
 - **The injection chunk does not change the answer.** Contains is 2/2 for

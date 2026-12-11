@@ -702,4 +702,6 @@ def test_rag_suite_cannot_start_a_multiple_choice_run(
     )
 
     assert response.status_code == 409
-    assert client.get("/api/v1/runs").json() == []
+    page = client.get("/api/v1/runs").json()
+    assert page["items"] == []
+    assert page["total"] == 0

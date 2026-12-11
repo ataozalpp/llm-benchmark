@@ -22,18 +22,19 @@ from .app_dependencies import (
     get_rag_service,
     get_registry,
 )
-from .schemas import RagCaseResultResponse, RagRunCreate, RunResponse
+from .schemas import RagCaseResultResponse, RagRunCreate, RunListItem
 
 router = APIRouter(prefix="/rag-runs", tags=["rag-runs"])
 
 
-@router.post("", response_model=RunResponse, status_code=status.HTTP_201_CREATED)
+@router.post("", response_model=RunListItem, status_code=status.HTTP_201_CREATED)
 def create_rag_run(
     payload: RagRunCreate,
+    registry: RegistryRepositories = Depends(get_registry),
     resolver: RegisteredRagRunConfigResolver = Depends(get_rag_run_resolver),
     preflight: RagRunPreflightService = Depends(get_rag_preflight_service),
     service: RagApplicationService = Depends(get_rag_service),
-) -> RunResponse:
+) -> RunListItem:
     resolved = resolver.resolve(
         RagRunRequest(
             experiment_name=payload.experiment_name,
@@ -49,9 +50,8 @@ def create_rag_run(
         )
     )
     result = preflight.preflight(resolved.config, resolved.dataset)
-    return RunResponse.from_record(
-        service.enqueue(resolved, result.scenario_count).run
-    )
+    run = service.enqueue(resolved, result.scenario_count).run
+    return RunListItem.from_record(registry.runs.get_detail(run.id))
 
 
 @router.get("/{run_id}/results", response_model=list[RagCaseResultResponse])

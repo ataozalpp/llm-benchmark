@@ -60,6 +60,8 @@ services:
       - "8000"
     environment:
       LLM_BENCHMARK_DATABASE_URL: postgresql+psycopg://llm_benchmark:llm_benchmark_dev@postgres:5432/llm_benchmark
+      # Comma-separated exact origins for the results UI; '*' is rejected.
+      LLM_BENCHMARK_CORS_ORIGINS: ${LLM_BENCHMARK_CORS_ORIGINS:-http://localhost:5173}
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

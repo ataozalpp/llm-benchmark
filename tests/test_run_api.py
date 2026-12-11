@@ -132,10 +132,12 @@ def test_run_routes_appear_in_openapi_without_server_controlled_request_fields()
         "dataset_path",
     }
     assert forbidden.isdisjoint(properties)
-    assert (
-        "error_message"
-        not in document["components"]["schemas"]["RunResponse"]["properties"]
-    )
+    schemas = document["components"]["schemas"]
+    assert "RunResponse" not in schemas
+    for name in ("RunListItem", "McqRunDetail", "RagRunDetail"):
+        assert {"error_message", "artifact_directory"}.isdisjoint(
+            schemas[name]["properties"]
+        )
 
 
 def test_successful_run_creation_listing_detail_and_results(
@@ -147,10 +149,10 @@ def test_successful_run_creation_listing_detail_and_results(
     assert created.status_code == 201
     run = created.json()
     assert run["status"] == "queued"
-    assert run["sample_count"] == 1
-    assert run["summary"] is None
+    assert run["case_count"] == 1
+    assert "summary" not in run
     assert run["started_at"] is None
-    assert run["completed_at"] is None
+    assert run["finished_at"] is None
     assert "artifact_directory" not in run
     assert "resolved_config" not in run
     assert sample_row_count(run_api) == 0
@@ -159,9 +161,17 @@ def test_successful_run_creation_listing_detail_and_results(
     assert run_one_worker_job(run_api) is True
     run = client.get(f"/api/v1/runs/{run['id']}").json()
     assert run["status"] == "completed"
+    assert run["summary_status"] == "available"
     assert run["summary"]["overall"]["correct_count"] == 1
 
-    assert client.get("/api/v1/runs").json() == [run]
+    page = client.get("/api/v1/runs").json()
+    assert page["total"] == 1
+    item = page["items"][0]
+    assert item["id"] == run["id"]
+    assert item["status"] == "completed"
+    assert item["case_count"] == run["case_count"] == 1
+    assert item["finished_at"] == run["finished_at"]
+    assert "summary" not in item
     assert client.get(f"/api/v1/runs/{run['id']}").json() == run
     results = client.get(f"/api/v1/runs/{run['id']}/results").json()
     assert len(results) == 1
@@ -205,10 +215,10 @@ def test_run_submission_is_queued_without_execution_or_artifacts(
     assert response.status_code == 201
     run = response.json()
     assert run["status"] == "queued"
-    assert run["sample_count"] == 1
-    assert run["summary"] is None
+    assert run["case_count"] == 1
+    assert "summary" not in run
     assert run["started_at"] is None
-    assert run["completed_at"] is None
+    assert run["finished_at"] is None
     assert executor_calls == 0
     assert sample_row_count(run_api) == 0
     assert not run_api["output_root"].exists()

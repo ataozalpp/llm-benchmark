@@ -702,7 +702,16 @@ checksum-verified suite, not from result rows. The run summary stored on
 `benchmark_runs` can have the version 1 shape (runs before this change, no
 `by_scenario_type`), version 2, or version 3 (adds the lenient metrics);
 case evaluations from `rag-match-v2` add `answer_contains_reference` to the
-JSON `evaluation` column, so no migration is needed. Artifacts, including `trace.jsonl` and the terminal
+JSON `evaluation` column, so no migration is needed. `GET /api/v1/runs/{id}`
+reads all three versions into `RagRunSummary` (an absent
+`summary_schema_version` means 1): fields a version did not record are null
+(`by_scenario_type` in version 1, `answer_contains_reference` and
+`abstention_attempted` in versions 1 and 2), never recomputed, and a summary
+that lacks a field its version requires is reported as
+`summary_status: unreadable`. `GET /api/v1/runs/{id}/trace` serves the
+run's `trace.jsonl` (see
+[Read API for the results UI](architecture.md#read-api-for-the-results-ui)).
+Artifacts, including `trace.jsonl` and the terminal
 `trace_status`, are written as for the CLI under
 `outputs/api/rag/<run_id>/`; traces are not stored in the database. Database
 rows and files are not one

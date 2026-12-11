@@ -6,10 +6,12 @@ from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from threading import Lock
+from typing import Literal
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict
 
 from llm_benchmark.application import RegistrationMismatchError
 from llm_benchmark.config import RunConfig
@@ -40,6 +42,13 @@ from llm_benchmark.rag.run_preflight import (
 )
 from llm_benchmark.rag.run_resolution import RagRunRequestError
 from llm_benchmark.retrieval.run_config import DenseEmbeddingConfig
+from llm_benchmark.run_artifacts import (
+    ArtifactPathRejectedError,
+    TraceNotFoundError,
+    TraceTooLargeError,
+    TraceUnreadableError,
+    UnsupportedTraceSchemaError,
+)
 from llm_benchmark.run_preflight import (
     DatasetPreflightError,
     RunApiGuardrailPolicy,
@@ -48,6 +57,14 @@ from llm_benchmark.run_preflight import (
 )
 from llm_benchmark.run_resolution import RunConfigResolutionError
 from llm_benchmark.runner import PipelineExecution, execute_benchmark
+
+from .cors import cors_origins_from_env, install_cors
+
+
+class HealthResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["ok"]
 
 
 def create_app(
@@ -61,6 +78,7 @@ def create_app(
     rag_guardrail_policy: RagRunGuardrailPolicy | None = None,
     embedding_profiles: dict[str, DenseEmbeddingConfig] | None = None,
     embeddings_check: Callable[[], bool] = embeddings_available,
+    cors_origins: tuple[str, ...] | None = None,
 ) -> FastAPI:
     app = FastAPI(title="LLM Benchmark Registry API", version="1.0.0")
     app.state.registry = registry
@@ -81,11 +99,18 @@ def create_app(
         load_embedding_profiles() if embedding_profiles is None else embedding_profiles
     )
     app.state.embeddings_check = embeddings_check
+    install_cors(app, cors_origins_from_env() if cors_origins is None else cors_origins)
     _install_exception_handlers(app)
 
     from .routes import router
 
     app.include_router(router)
+
+    @app.get("/health", response_model=HealthResponse, tags=["health"])
+    def health() -> HealthResponse:
+        # Liveness only: it never touches the database.
+        return HealthResponse(status="ok")
+
     return app
 
 
@@ -181,6 +206,52 @@ def _install_exception_handlers(app: FastAPI) -> None:
                 "detail": (f"{error.entity} record was not found"),
                 "record_id": error.record_id,
             },
+        )
+
+    @app.exception_handler(TraceNotFoundError)
+    async def trace_not_found(_: Request, __: TraceNotFoundError) -> JSONResponse:
+        return JSONResponse(
+            status_code=404,
+            content={"detail": "Run has no trace", "code": "trace_not_found"},
+        )
+
+    def trace_conflict(
+        detail: str, code: str, found_schema_version: int | None = None
+    ) -> JSONResponse:
+        # Bodies never carry a path or the stored directory.
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": detail,
+                "code": code,
+                "found_schema_version": found_schema_version,
+            },
+        )
+
+    @app.exception_handler(UnsupportedTraceSchemaError)
+    async def unsupported_trace_schema(
+        _: Request, error: UnsupportedTraceSchemaError
+    ) -> JSONResponse:
+        return trace_conflict(
+            "Run trace uses an unsupported schema version; only version 2 is served",
+            "unsupported_trace_schema_version",
+            error.found_version,
+        )
+
+    @app.exception_handler(TraceUnreadableError)
+    async def trace_unreadable(_: Request, __: TraceUnreadableError) -> JSONResponse:
+        return trace_conflict("Run trace is unreadable", "trace_unreadable")
+
+    @app.exception_handler(TraceTooLargeError)
+    async def trace_too_large(_: Request, __: TraceTooLargeError) -> JSONResponse:
+        return trace_conflict("Run trace exceeds the read limit", "trace_too_large")
+
+    @app.exception_handler(ArtifactPathRejectedError)
+    async def artifact_path_rejected(
+        _: Request, __: ArtifactPathRejectedError
+    ) -> JSONResponse:
+        return trace_conflict(
+            "Run artifact location was rejected", "artifact_path_rejected"
         )
 
     @app.exception_handler(UniquenessConflictError)

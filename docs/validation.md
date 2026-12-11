@@ -4,6 +4,96 @@ This document summarizes completed software and local operational validation.
 The real-model results are small diagnostic smoke runs, not statistically
 sufficient model benchmarks.
 
+## Read API for the results UI (2026-12-11)
+
+`feature/api-read-for-ui` (roadmap step 2, PR 1): paginated run list, typed
+run detail, artifact reader with environment/identity, trace API, CORS and
+health endpoint. All checks below ran on commit
+`ed122f01549cd703d9ea05cf987c0a1a98ab5f47` (stage D).
+
+- Full forced-offline regression without the MCP server Python or the
+  PostgreSQL test URL: **4083 passed, 13 skipped** (previously 3963 passed,
+  13 skipped). Ruff passed. The skips are the same: seven MCP stdio, six
+  PostgreSQL.
+- PostgreSQL (maintainer, 2026-12-11): Compose `postgres:16` service, database
+  `llm_benchmark_test`, `tests/test_postgresql.py`: **11 passed, 0 skipped**.
+  The file has no new tests on this branch; it collects 11 tests on `main` as
+  well. Six are marked `postgres` and need the test URL (the earlier
+  "6 passed" records count only these); five are URL guard tests that run in
+  every offline suite (three unsafe URLs rejected, the explicit test database
+  accepted, no fallback to the runtime database URL). The only change is that
+  `test_postgresql_fastapi_uploaded_dataset_mock_run` now asserts the new
+  contracts: the `POST` response is a list item without `summary` and with
+  `finished_at`/`case_count`, the detail carries `task_type`,
+  `summary_status`, the summary and a redacted `config`, and `GET /runs`
+  returns a page filtered by `task_type`.
+
+### Regression on existing runs
+
+The read API was run against the maintainer's populated Compose database
+(10 runs recorded since August: 6 MCQ, 4 RAG, all `completed`) before the
+smoke run below.
+
+- `GET /api/v1/runs` listed all 10 (10 distinct ids). `GET /api/v1/runs/{id}`
+  returned 200 for all 10; `summary_status: unreadable`: 0.
+- Summary variants: MCQ 6, RAG v1 3 (runs 6, 8, 9), RAG v2 1 (run 10).
+  `summary_status` and `artifacts_status` were `available` for all 10, and
+  every detail had a config view and identity.
+- `environment` was `null` for RAG runs 6 and 8 and present for the other 8.
+  Their artifact directories have no `environment.json`: RAG runs started
+  writing it with `chore/record-git-revision` (squash-merged 2026-12-02; see
+  [Code provenance checkpoint](#code-provenance-checkpoint-2026-11-30)), and
+  the artifacts of run 6 (2026-11-10) and run 8 (2026-11-28) predate it. Run 9
+  (2026-12-01) was produced from that branch and records `git_commit`
+  `a84790f…`. `null` is the expected value for missing telemetry; no code was
+  changed.
+- Trace: MCQ 5 × 404 `trace_not_found` (runs from August, before traces
+  existed) and 1 × 409 `unsupported_trace_schema_version` (run 7); RAG
+  3 × 200 (runs 8, 9, 10) and 1 × 404 `trace_not_found` (run 6, no
+  `trace.jsonl`).
+
+### Docker Compose smoke (maintainer, 2026-12-11)
+
+Built from a clean tree with `LLM_BENCHMARK_GIT_REVISION`. `migrate` exited 0
+(no pending revision).
+
+- `GET /health`: 200 `{"status":"ok"}`.
+- Registered a mock endpoint (20), model (16) and `rag_suite_json_v1` dataset
+  (14) from `examples/rag/policy_qa_smoke.json`. `POST /api/v1/rag-runs`
+  (synthetic, `bm25`, k=2) returned run 11 `queued`, `case_count` 5, with the
+  list-item keys only (`id`, `experiment_name`, `task_type`, `status`,
+  `model`, `dataset`, `prompt_version`, `retriever`, `k`, `case_count`,
+  `created_at`, `started_at`, `finished_at`, `error_type`). The worker
+  completed it.
+- `GET /api/v1/runs?task_type=rag&limit=5`: 200, `total` 5, `limit` 5,
+  `offset` 0, first item run 11 (`rag`, `completed`, `bm25`, k=2,
+  `case_count` 5, `prompt_version` `rag-grounded-json-v1`, `finished_at`
+  `2026-12-11T21:51:20.967108Z`). List items carry no `summary`, `config` or
+  `artifact_directory`.
+- `GET /api/v1/runs/11`: 200, `task_type` `rag`, `summary_status` `available`,
+  `summary_schema_version` 3, `artifacts_status` `available`. Summary:
+  `case_count` 5, completion 5/5, `answer_exact_match` 0/4, `by_scenario_type`
+  `untyped`. Identity: `run_fingerprint` `af8876f7…c784`, evaluator
+  `rag-match-v2`, manifest `completed`, trace `complete`. Config: `bm25`, k=2,
+  `redacted_fields` `suite_path`, `output_dir`, `model.base_url`,
+  `model.credential_env_var`; none of these values appeared anywhere else in
+  the response.
+- Environment: `git_commit` `ed122f01…`, `git_commit_source: env`,
+  `git_dirty: null`, Python 3.12.16. The image contains no Git checkout, so
+  the commit comes from `LLM_BENCHMARK_GIT_REVISION` and dirtiness cannot be
+  determined; this is the expected container behavior, not missing data.
+- `GET /api/v1/runs/11/trace?limit=20`: 200, `schema_version` 2, `total` 40,
+  20 returned, first event `scenario_started` (seq 1). With
+  `sample_id=q-refund`: 8 of 8 events, all of that sample, in the order
+  `scenario_started` > `retrieval_query` > `retrieval_result` >
+  `model_request` > `model_response` > `final_answer` > `task_evaluation` >
+  `scenario_completed`. Unknown run 999999: 404.
+- CORS: origin `http://localhost:5173` received
+  `access-control-allow-origin`; another origin received none. A `DELETE`
+  preflight was rejected (400, `access-control-allow-methods: GET, POST`).
+- Synthetic provider results validate the pipeline only; they are not a
+  model-quality claim. No real-model requests were made for this step.
+
 ## Kelpline real-model baseline (2026-12-10/11)
 
 `feature/rag-scenarios-lite`, after stage C. Real-model baseline on the

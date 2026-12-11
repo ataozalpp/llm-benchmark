@@ -6,7 +6,7 @@ import re
 from collections.abc import Iterable
 from typing import Any, TypeVar
 
-from sqlalchemy import Select, select, update
+from sqlalchemy import Select, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -37,6 +37,8 @@ from .records import (
     ProviderEndpointRecord,
     RagCaseResultCreate,
     RagCaseResultRecord,
+    RunListPageRecord,
+    RunListRecord,
     SampleResultCreate,
     SampleResultRecord,
 )
@@ -407,6 +409,64 @@ class BenchmarkRunRepository(_Repository):
         with self._session_factory() as session:
             rows = session.scalars(select(BenchmarkRun).order_by(BenchmarkRun.id)).all()
             return [BenchmarkRunRecord.model_validate(row) for row in rows]
+
+    def list_page(
+        self,
+        *,
+        limit: int,
+        offset: int = 0,
+        task_type: TaskType | str | None = None,
+        status: RunStatus | str | None = None,
+        model_id: int | None = None,
+    ) -> RunListPageRecord:
+        """Return one page of runs, newest first, with model and dataset names.
+
+        ``total`` counts every run matching the filters, independent of the
+        page window. Soft-deleted models and datasets still appear by name.
+        """
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("limit must be a positive integer")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a nonnegative integer")
+        conditions = []
+        if task_type is not None:
+            conditions.append(BenchmarkRun.task_type == TaskType(task_type))
+        if status is not None:
+            conditions.append(BenchmarkRun.status == RunStatus(status))
+        if model_id is not None:
+            conditions.append(BenchmarkRun.model_id == model_id)
+
+        with self._session_factory() as session:
+            total = session.scalar(
+                select(func.count()).select_from(BenchmarkRun).where(*conditions)
+            )
+            rows = session.execute(
+                select(
+                    BenchmarkRun.id,
+                    BenchmarkRun.experiment_name,
+                    BenchmarkRun.task_type,
+                    BenchmarkRun.status,
+                    BenchmarkRun.model_id,
+                    RegisteredModel.name.label("model_name"),
+                    RegisteredModel.model_identifier,
+                    BenchmarkRun.dataset_id,
+                    RegisteredDataset.name.label("dataset_name"),
+                    BenchmarkRun.resolved_config_json,
+                    BenchmarkRun.sample_count,
+                    BenchmarkRun.created_at,
+                    BenchmarkRun.started_at,
+                    BenchmarkRun.completed_at,
+                    BenchmarkRun.error_type,
+                )
+                .join(RegisteredModel, RegisteredModel.id == BenchmarkRun.model_id)
+                .join(RegisteredDataset, RegisteredDataset.id == BenchmarkRun.dataset_id)
+                .where(*conditions)
+                .order_by(BenchmarkRun.created_at.desc(), BenchmarkRun.id.desc())
+                .limit(limit)
+                .offset(offset)
+            ).all()
+            items = tuple(RunListRecord.model_validate(row._mapping) for row in rows)
+        return RunListPageRecord(items=items, total=int(total or 0))
 
     def claim_next_queued(self) -> BenchmarkRunRecord | None:
         while True:

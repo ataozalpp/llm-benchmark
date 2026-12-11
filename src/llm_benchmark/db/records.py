@@ -76,6 +76,35 @@ class BenchmarkRunRecord(RepositoryRecord):
     error_message: str | None
 
 
+class RunListRecord(RepositoryRecord):
+    """Compact run row for listings: no summary, error message or artifact path.
+
+    ``resolved_config_json`` is kept so readers can extract display fields
+    such as the prompt version; it is never returned to clients as is.
+    """
+
+    id: int
+    experiment_name: str
+    task_type: TaskType
+    status: RunStatus
+    model_id: int
+    model_name: str
+    model_identifier: str
+    dataset_id: int
+    dataset_name: str
+    resolved_config_json: dict[str, Any]
+    sample_count: int
+    created_at: datetime
+    started_at: datetime | None
+    completed_at: datetime | None
+    error_type: str | None
+
+
+class RunListPageRecord(RepositoryRecord):
+    items: tuple[RunListRecord, ...]
+    total: int
+
+
 class SampleResultCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 

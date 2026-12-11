@@ -173,7 +173,7 @@ def work(context, **kwargs):
 
 
 def run_count(context):
-    return len(context["client"].get("/api/v1/runs").json())
+    return context["client"].get("/api/v1/runs").json()["total"]
 
 
 def test_synthetic_bm25_run_end_to_end(rag_api, fake_embeddings):

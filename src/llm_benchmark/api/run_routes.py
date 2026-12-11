@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from llm_benchmark.application import BenchmarkApplicationService
 from llm_benchmark.db.registry import RegistryRepositories
@@ -15,7 +17,17 @@ from .app_dependencies import (
     get_run_config_resolver,
     get_run_preflight_service,
 )
-from .schemas import RunCreate, RunResponse, SampleResultResponse
+from .schemas import (
+    RUN_LIST_DEFAULT_LIMIT,
+    RUN_LIST_MAX_LIMIT,
+    RunCreate,
+    RunListItem,
+    RunListPage,
+    RunResponse,
+    RunStatusName,
+    RunTaskType,
+    SampleResultResponse,
+)
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -51,11 +63,31 @@ def create_run(
     return RunResponse.from_record(result.run)
 
 
-@router.get("", response_model=list[RunResponse])
+@router.get("", response_model=RunListPage)
 def list_runs(
     registry: RegistryRepositories = Depends(get_registry),
-) -> list[RunResponse]:
-    return [RunResponse.from_record(record) for record in registry.runs.list_runs()]
+    limit: Annotated[
+        int, Query(ge=1, le=RUN_LIST_MAX_LIMIT)
+    ] = RUN_LIST_DEFAULT_LIMIT,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    task_type: RunTaskType | None = None,
+    status: RunStatusName | None = None,
+    model_id: Annotated[int | None, Query(gt=0)] = None,
+) -> RunListPage:
+    """List runs newest first (created_at, then id, descending)."""
+    page = registry.runs.list_page(
+        limit=limit,
+        offset=offset,
+        task_type=task_type,
+        status=status,
+        model_id=model_id,
+    )
+    return RunListPage(
+        items=[RunListItem.from_record(record) for record in page.items],
+        total=page.total,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get("/{run_id}", response_model=RunResponse)

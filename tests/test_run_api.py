@@ -161,7 +161,14 @@ def test_successful_run_creation_listing_detail_and_results(
     assert run["status"] == "completed"
     assert run["summary"]["overall"]["correct_count"] == 1
 
-    assert client.get("/api/v1/runs").json() == [run]
+    page = client.get("/api/v1/runs").json()
+    assert page["total"] == 1
+    item = page["items"][0]
+    assert item["id"] == run["id"]
+    assert item["status"] == "completed"
+    assert item["case_count"] == run["sample_count"] == 1
+    assert item["finished_at"] == run["completed_at"]
+    assert "summary" not in item
     assert client.get(f"/api/v1/runs/{run['id']}").json() == run
     results = client.get(f"/api/v1/runs/{run['id']}/results").json()
     assert len(results) == 1

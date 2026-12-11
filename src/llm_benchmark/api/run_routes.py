@@ -17,13 +17,13 @@ from .app_dependencies import (
     get_run_config_resolver,
     get_run_preflight_service,
 )
+from .run_views import RunDetail, build_run_detail
 from .schemas import (
     RUN_LIST_DEFAULT_LIMIT,
     RUN_LIST_MAX_LIMIT,
     RunCreate,
     RunListItem,
     RunListPage,
-    RunResponse,
     RunStatusName,
     RunTaskType,
     SampleResultResponse,
@@ -32,13 +32,14 @@ from .schemas import (
 router = APIRouter(prefix="/runs", tags=["runs"])
 
 
-@router.post("", response_model=RunResponse, status_code=status.HTTP_201_CREATED)
+@router.post("", response_model=RunListItem, status_code=status.HTTP_201_CREATED)
 def create_run(
     payload: RunCreate,
+    registry: RegistryRepositories = Depends(get_registry),
     resolver: RegisteredRunConfigResolver = Depends(get_run_config_resolver),
     preflight: RunPreflightService = Depends(get_run_preflight_service),
     service: BenchmarkApplicationService = Depends(get_benchmark_service),
-) -> RunResponse:
+) -> RunListItem:
     resolved = resolver.resolve(
         RunConfigRequest(
             experiment_name=payload.experiment_name,
@@ -60,7 +61,7 @@ def create_run(
         config=resolved.config,
         selected_sample_count=preflight_result.selected_sample_count,
     )
-    return RunResponse.from_record(result.run)
+    return RunListItem.from_record(registry.runs.get_detail(result.run.id))
 
 
 @router.get("", response_model=RunListPage)
@@ -90,11 +91,13 @@ def list_runs(
     )
 
 
-@router.get("/{run_id}", response_model=RunResponse)
+@router.get("/{run_id}", response_model=RunDetail)
 def get_run(
     run_id: int, registry: RegistryRepositories = Depends(get_registry)
-) -> RunResponse:
-    return RunResponse.from_record(registry.runs.get_by_id(run_id))
+) -> RunDetail:
+    """One run with its typed summary and a config view without URLs, paths or
+    credential names."""
+    return build_run_detail(registry.runs.get_detail(run_id))
 
 
 @router.get("/{run_id}/results", response_model=list[SampleResultResponse])

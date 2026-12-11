@@ -184,13 +184,15 @@ def test_synthetic_bm25_run_end_to_end(rag_api, fake_embeddings):
     queued = response.json()
     assert queued["status"] == "queued"
     assert queued["task_type"] == "rag"
-    assert queued["seed"] is None
-    assert queued["sample_count"] == 5
-    assert queued["summary"] is None
+    assert queued["case_count"] == 5
+    assert queued["retriever"] == "bm25"
+    assert "summary" not in queued
 
     assert work(rag_api) is True
     run = rag_api["client"].get(f"/api/v1/runs/{queued['id']}").json()
     assert run["status"] == "completed"
+    assert run["seed"] is None
+    assert run["summary_status"] == "available"
     assert run["summary"]["case_count"] == 5
     assert run["summary"]["status_counts"]["completed"] == 5
     assert fake_embeddings == []

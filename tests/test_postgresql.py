@@ -502,10 +502,10 @@ def test_postgresql_fastapi_uploaded_dataset_mock_run(
         assert run_response.status_code == 201
         public_run = run_response.json()
         assert public_run["status"] == "queued"
-        assert public_run["summary"] is None
+        assert "summary" not in public_run
         assert public_run["started_at"] is None
-        assert public_run["completed_at"] is None
-        assert public_run["sample_count"] == 1
+        assert public_run["finished_at"] is None
+        assert public_run["case_count"] == 1
         assert str(tmp_path) not in run_response.text
         queued_results = client.get(f"/api/v1/runs/{public_run['id']}/results")
         assert queued_results.status_code == 200
@@ -521,9 +521,25 @@ def test_postgresql_fastapi_uploaded_dataset_mock_run(
         assert completed_response.status_code == 200
         public_run = completed_response.json()
         assert public_run["status"] == "completed"
-        assert public_run["summary"] is not None
+        assert public_run["task_type"] == "multiple_choice"
+        assert public_run["summary_status"] == "available"
+        assert public_run["summary"]["overall"]["total_samples"] == 1
+        assert public_run["config"]["redacted_fields"]
         assert public_run["started_at"] is not None
-        assert public_run["completed_at"] is not None
+        assert public_run["finished_at"] is not None
+        assert str(tmp_path) not in completed_response.text
+        page_response = client.get(
+            "/api/v1/runs", params={"task_type": "multiple_choice", "limit": 1}
+        )
+        assert page_response.status_code == 200
+        page = page_response.json()
+        assert page["total"] == 1
+        assert page["items"][0]["id"] == public_run["id"]
+        assert page["items"][0]["dataset"]["id"] == upload["id"]
+        assert page["items"][0]["finished_at"] == public_run["finished_at"]
+        assert client.get(
+            "/api/v1/runs", params={"task_type": "rag"}
+        ).json()["total"] == 0
         results_response = client.get(f"/api/v1/runs/{public_run['id']}/results")
         assert results_response.status_code == 200
         results = results_response.json()

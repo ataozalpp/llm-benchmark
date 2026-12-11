@@ -37,6 +37,7 @@ from .records import (
     ProviderEndpointRecord,
     RagCaseResultCreate,
     RagCaseResultRecord,
+    RunDetailRecord,
     RunListPageRecord,
     RunListRecord,
     SampleResultCreate,
@@ -441,25 +442,7 @@ class BenchmarkRunRepository(_Repository):
                 select(func.count()).select_from(BenchmarkRun).where(*conditions)
             )
             rows = session.execute(
-                select(
-                    BenchmarkRun.id,
-                    BenchmarkRun.experiment_name,
-                    BenchmarkRun.task_type,
-                    BenchmarkRun.status,
-                    BenchmarkRun.model_id,
-                    RegisteredModel.name.label("model_name"),
-                    RegisteredModel.model_identifier,
-                    BenchmarkRun.dataset_id,
-                    RegisteredDataset.name.label("dataset_name"),
-                    BenchmarkRun.resolved_config_json,
-                    BenchmarkRun.sample_count,
-                    BenchmarkRun.created_at,
-                    BenchmarkRun.started_at,
-                    BenchmarkRun.completed_at,
-                    BenchmarkRun.error_type,
-                )
-                .join(RegisteredModel, RegisteredModel.id == BenchmarkRun.model_id)
-                .join(RegisteredDataset, RegisteredDataset.id == BenchmarkRun.dataset_id)
+                _named_run_select()
                 .where(*conditions)
                 .order_by(BenchmarkRun.created_at.desc(), BenchmarkRun.id.desc())
                 .limit(limit)
@@ -467,6 +450,21 @@ class BenchmarkRunRepository(_Repository):
             ).all()
             items = tuple(RunListRecord.model_validate(row._mapping) for row in rows)
         return RunListPageRecord(items=items, total=int(total or 0))
+
+    def get_detail(self, run_id: int) -> RunDetailRecord:
+        """Return one run with model and dataset names and its stored summary."""
+        with self._session_factory() as session:
+            row = session.execute(
+                _named_run_select(
+                    BenchmarkRun.config_hash,
+                    BenchmarkRun.seed,
+                    BenchmarkRun.summary_json,
+                    BenchmarkRun.artifact_directory,
+                ).where(BenchmarkRun.id == run_id)
+            ).first()
+            if row is None:
+                raise RecordNotFoundError("benchmark run", run_id)
+            return RunDetailRecord.model_validate(row._mapping)
 
     def claim_next_queued(self) -> BenchmarkRunRecord | None:
         while True:
@@ -666,3 +664,29 @@ def _raise_integrity_error(error: IntegrityError, entity: str, identity: str) ->
     raise RepositoryError(
         f"Unable to persist {entity} because a database constraint failed"
     ) from error
+
+
+def _named_run_select(*extra: Any) -> Select[Any]:
+    """Run columns joined with model and dataset names (soft-deleted included)."""
+    return (
+        select(
+            BenchmarkRun.id,
+            BenchmarkRun.experiment_name,
+            BenchmarkRun.task_type,
+            BenchmarkRun.status,
+            BenchmarkRun.model_id,
+            RegisteredModel.name.label("model_name"),
+            RegisteredModel.model_identifier,
+            BenchmarkRun.dataset_id,
+            RegisteredDataset.name.label("dataset_name"),
+            BenchmarkRun.resolved_config_json,
+            BenchmarkRun.sample_count,
+            BenchmarkRun.created_at,
+            BenchmarkRun.started_at,
+            BenchmarkRun.completed_at,
+            BenchmarkRun.error_type,
+            *extra,
+        )
+        .join(RegisteredModel, RegisteredModel.id == BenchmarkRun.model_id)
+        .join(RegisteredDataset, RegisteredDataset.id == BenchmarkRun.dataset_id)
+    )

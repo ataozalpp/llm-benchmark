@@ -100,6 +100,15 @@ class RunListRecord(RepositoryRecord):
     error_type: str | None
 
 
+class RunDetailRecord(RunListRecord):
+    """One run with model and dataset names plus the heavier stored fields."""
+
+    config_hash: str
+    seed: int | None
+    summary_json: dict[str, Any] | None
+    artifact_directory: str
+
+
 class RunListPageRecord(RepositoryRecord):
     items: tuple[RunListRecord, ...]
     total: int

@@ -15,7 +15,6 @@ from pydantic import (
 )
 
 from llm_benchmark.db.records import (
-    BenchmarkRunRecord,
     DatasetRecord,
     ModelRecord,
     ProviderEndpointRecord,
@@ -296,51 +295,6 @@ class RunCreate(StrictSchema):
         ):
             raise ValueError("sample_size must equal the number of sample_ids")
         return self
-
-
-class RunResponse(StrictSchema):
-    id: int
-    experiment_name: str
-    task_type: Literal["multiple_choice", "rag"]
-    model_id: int
-    dataset_id: int
-    status: Literal["queued", "running", "completed", "failed", "cancelled"]
-    config_hash: str
-    seed: int | None
-    sample_count: int
-    summary: dict[str, Any] | None
-    created_at: datetime
-    started_at: datetime | None
-    completed_at: datetime | None
-    error_type: str | None
-
-    @field_validator("created_at", "started_at", "completed_at", mode="after")
-    @classmethod
-    def normalize_optional_utc(cls, value: datetime | None) -> datetime | None:
-        if value is None:
-            return None
-        if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value.astimezone(timezone.utc)
-
-    @classmethod
-    def from_record(cls, record: BenchmarkRunRecord) -> "RunResponse":
-        return cls(
-            id=record.id,
-            experiment_name=record.experiment_name,
-            task_type=record.task_type.value,
-            model_id=record.model_id,
-            dataset_id=record.dataset_id,
-            status=record.status.value,
-            config_hash=record.config_hash,
-            seed=record.seed,
-            sample_count=record.sample_count,
-            summary=record.summary_json,
-            created_at=record.created_at,
-            started_at=record.started_at,
-            completed_at=record.completed_at,
-            error_type=record.error_type,
-        )
 
 
 RunTaskType = Literal["multiple_choice", "rag"]

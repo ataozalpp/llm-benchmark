@@ -40,6 +40,13 @@ from llm_benchmark.rag.run_preflight import (
 )
 from llm_benchmark.rag.run_resolution import RagRunRequestError
 from llm_benchmark.retrieval.run_config import DenseEmbeddingConfig
+from llm_benchmark.run_artifacts import (
+    ArtifactPathRejectedError,
+    TraceNotFoundError,
+    TraceTooLargeError,
+    TraceUnreadableError,
+    UnsupportedTraceSchemaError,
+)
 from llm_benchmark.run_preflight import (
     DatasetPreflightError,
     RunApiGuardrailPolicy,
@@ -181,6 +188,52 @@ def _install_exception_handlers(app: FastAPI) -> None:
                 "detail": (f"{error.entity} record was not found"),
                 "record_id": error.record_id,
             },
+        )
+
+    @app.exception_handler(TraceNotFoundError)
+    async def trace_not_found(_: Request, __: TraceNotFoundError) -> JSONResponse:
+        return JSONResponse(
+            status_code=404,
+            content={"detail": "Run has no trace", "code": "trace_not_found"},
+        )
+
+    def trace_conflict(
+        detail: str, code: str, found_schema_version: int | None = None
+    ) -> JSONResponse:
+        # Bodies never carry a path or the stored directory.
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": detail,
+                "code": code,
+                "found_schema_version": found_schema_version,
+            },
+        )
+
+    @app.exception_handler(UnsupportedTraceSchemaError)
+    async def unsupported_trace_schema(
+        _: Request, error: UnsupportedTraceSchemaError
+    ) -> JSONResponse:
+        return trace_conflict(
+            "Run trace uses an unsupported schema version; only version 2 is served",
+            "unsupported_trace_schema_version",
+            error.found_version,
+        )
+
+    @app.exception_handler(TraceUnreadableError)
+    async def trace_unreadable(_: Request, __: TraceUnreadableError) -> JSONResponse:
+        return trace_conflict("Run trace is unreadable", "trace_unreadable")
+
+    @app.exception_handler(TraceTooLargeError)
+    async def trace_too_large(_: Request, __: TraceTooLargeError) -> JSONResponse:
+        return trace_conflict("Run trace exceeds the read limit", "trace_too_large")
+
+    @app.exception_handler(ArtifactPathRejectedError)
+    async def artifact_path_rejected(
+        _: Request, __: ArtifactPathRejectedError
+    ) -> JSONResponse:
+        return trace_conflict(
+            "Run artifact location was rejected", "artifact_path_rejected"
         )
 
     @app.exception_handler(UniquenessConflictError)

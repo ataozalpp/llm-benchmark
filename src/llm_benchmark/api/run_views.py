@@ -27,6 +27,15 @@ from pydantic import (
 from llm_benchmark.config import RunConfig
 from llm_benchmark.db.records import RunDetailRecord
 from llm_benchmark.rag.run_config import RagRunConfig
+from llm_benchmark.run_artifacts import (
+    ENVIRONMENT_FILE,
+    MANIFEST_FILE,
+    ArtifactMissingError,
+    ArtifactPathRejectedError,
+    ArtifactTooLargeError,
+    ArtifactUnreadableError,
+    RunArtifactReader,
+)
 
 from .schemas import RunListItem, _utc
 
@@ -35,6 +44,7 @@ logger = logging.getLogger(__name__)
 STORED_CONTEXT = {"stored": True}
 
 SummaryStatus = Literal["available", "absent", "unreadable"]
+ArtifactsStatus = Literal["available", "absent", "rejected"]
 
 MCQ_REDACTED_FIELDS = (
     "output_dir",
@@ -521,6 +531,131 @@ class RagSafeConfig(ReadModel):
         return cls.model_validate(values, context=STORED_CONTEXT)
 
 
+# --- Environment and identity ----------------------------------------------
+
+
+class NullableReadModel(ReadModel):
+    """Read model whose stored keys may all be missing (filled with null)."""
+
+    @classmethod
+    def _prepare_stored(cls, data: dict[str, Any]) -> dict[str, Any]:
+        return {name: None for name in cls.model_fields} | data
+
+
+class RunEnvironment(NullableReadModel):
+    """environment.json of the run; provenance only, never part of identity."""
+
+    python_version: str | None
+    python_implementation: str | None
+    operating_system: str | None
+    project_version: str | None
+    git_commit: str | None
+    git_dirty: bool | None = Field(description="Tracked files only.")
+    git_commit_source: Literal["git", "env"] | None = Field(
+        description="Null in runs recorded before the source was stored."
+    )
+    pyproject_sha256: str | None
+    runtime_packages: list[str] | None
+
+
+class McqRunIdentity(NullableReadModel):
+    """Identity hashes of an MCQ run, from its stored summary."""
+
+    run_fingerprint: str | None
+    fingerprint_version: int | None = Field(
+        description="Null in runs recorded before fingerprints were versioned."
+    )
+    resolved_config_hash: str | None
+    dataset_manifest_hash: str | None
+    prompt_template_hash: str | None
+    prompt_version: str | None
+    parser_version: str | None
+    evaluator_version: str | None
+
+
+class RagRunIdentity(NullableReadModel):
+    """Identity and status of a RAG run, from its manifest.json."""
+
+    run_fingerprint: str | None
+    corpus_hash: str | None
+    suite_hash: str | None
+    retriever_profile_hash: str | None
+    context_policy_version: str | None
+    prompt_version: str | None
+    generation_config_hash: str | None
+    evaluation_config_hash: str | None
+    evaluator_version: str | None
+    artifact_schema_version: int | None
+    suite_id: str | None
+    manifest_status: Literal["running", "completed", "failed"] | None
+    trace_status: Literal["complete", "incomplete"] | None
+    artifact_run_id: str | None
+
+    @classmethod
+    def _prepare_stored(cls, data: dict[str, Any]) -> dict[str, Any]:
+        renamed = {
+            **data,
+            "manifest_status": data.get("status"),
+            "artifact_run_id": data.get("run_id"),
+        }
+        return super()._prepare_stored(renamed)
+
+
+class _ArtifactViews(BaseModel):
+    status: ArtifactsStatus
+    environment: RunEnvironment | None = None
+    manifest: dict[str, Any] | None = None
+
+
+def _read_artifacts(
+    record: RunDetailRecord, reader: RunArtifactReader, *, with_manifest: bool
+) -> _ArtifactViews:
+    try:
+        if reader.run_directory(record.artifact_directory) is None:
+            return _ArtifactViews(status="absent")
+        environment = _read_optional_json(record, reader, ENVIRONMENT_FILE)
+        manifest = (
+            _read_optional_json(record, reader, MANIFEST_FILE) if with_manifest else None
+        )
+    except ArtifactPathRejectedError:
+        logger.warning("Run %s artifact path was rejected", record.id)
+        return _ArtifactViews(status="rejected")
+    return _ArtifactViews(
+        status="available",
+        environment=_validate_or_none(RunEnvironment, environment, record.id),
+        manifest=manifest,
+    )
+
+
+def _read_optional_json(
+    record: RunDetailRecord, reader: RunArtifactReader, name: str
+) -> dict[str, Any] | None:
+    try:
+        return reader.read_json(record.artifact_directory, name)
+    except ArtifactMissingError:
+        return None
+    except (ArtifactTooLargeError, ArtifactUnreadableError):
+        logger.warning("Run %s %s is unreadable", record.id, name)
+        return None
+
+
+def _validate_or_none(
+    model: type[ReadModel], data: dict[str, Any] | None, run_id: int
+) -> Any:
+    if data is None:
+        return None
+    try:
+        return model.model_validate(data, context=STORED_CONTEXT)
+    except ValidationError as error:
+        logger.warning(
+            "Run %s %s is unreadable (%d validation errors)",
+            run_id,
+            model.__name__,
+            error.error_count(),
+        )
+        return None
+
+
 # --- Run detail -------------------------------------------------------------
 
 
@@ -533,6 +668,15 @@ class _RunDetailBase(RunListItem):
             "summary does not match a supported schema version."
         )
     )
+    artifacts_status: ArtifactsStatus = Field(
+        description=(
+            "available: the run directory exists inside the output root (each "
+            "file field is still null when its file is missing or unreadable); "
+            "absent: no run directory yet or it was removed; rejected: the "
+            "recorded directory or a file in it escapes the output root."
+        )
+    )
+    environment: RunEnvironment | None
 
 
 class McqRunDetail(_RunDetailBase):
@@ -540,6 +684,9 @@ class McqRunDetail(_RunDetailBase):
     summary: McqRunSummary | None
     config: McqSafeConfig | None = Field(
         description="Null when the stored config no longer validates."
+    )
+    identity: McqRunIdentity | None = Field(
+        description="From the stored summary; null when there is none."
     )
 
 
@@ -549,19 +696,29 @@ class RagRunDetail(_RunDetailBase):
     config: RagSafeConfig | None = Field(
         description="Null when the stored config no longer validates."
     )
+    identity: RagRunIdentity | None = Field(
+        description="From manifest.json; null when it is missing or unreadable."
+    )
 
 
 RunDetail = Annotated[McqRunDetail | RagRunDetail, Field(discriminator="task_type")]
 
 
-def build_run_detail(record: RunDetailRecord) -> McqRunDetail | RagRunDetail:
+def build_run_detail(
+    record: RunDetailRecord, reader: RunArtifactReader
+) -> McqRunDetail | RagRunDetail:
     base = RunListItem.from_record(record).model_dump()
     base.update(config_hash=record.config_hash, seed=record.seed)
-    if record.task_type.value == "rag":
+    rag = record.task_type.value == "rag"
+    artifacts = _read_artifacts(record, reader, with_manifest=rag)
+    identity: Any
+    if rag:
+        identity = _validate_or_none(RagRunIdentity, artifacts.manifest, record.id)
         summary_reader = _read_rag_summary
         config_reader = RagSafeConfig.from_stored
         detail_cls: type[McqRunDetail] | type[RagRunDetail] = RagRunDetail
     else:
+        identity = _mcq_identity(record, base["prompt_version"])
         summary_reader = McqRunSummary.from_stored
         config_reader = McqSafeConfig.from_stored
         detail_cls = McqRunDetail
@@ -589,7 +746,27 @@ def build_run_detail(record: RunDetailRecord) -> McqRunDetail | RagRunDetail:
             error.error_count(),
         )
     return detail_cls(
-        **base, summary_status=summary_status, summary=summary, config=config
+        **base,
+        summary_status=summary_status,
+        summary=summary,
+        config=config,
+        artifacts_status=artifacts.status,
+        environment=artifacts.environment,
+        identity=identity,
+    )
+
+
+def _mcq_identity(
+    record: RunDetailRecord, prompt_version: str | None
+) -> McqRunIdentity | None:
+    # MCQ runs write no manifest.json; their identity hashes live in the
+    # summary, which is stored in the database, so no artifact is read.
+    if record.summary_json is None:
+        return None
+    return _validate_or_none(
+        McqRunIdentity,
+        {**record.summary_json, "prompt_version": prompt_version},
+        record.id,
     )
 
 

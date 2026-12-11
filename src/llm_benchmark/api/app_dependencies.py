@@ -15,6 +15,7 @@ from llm_benchmark.db.registry import RegistryRepositories
 from llm_benchmark.rag.application import RagApplicationService
 from llm_benchmark.rag.run_preflight import RagRunPreflightService
 from llm_benchmark.rag.run_resolution import RegisteredRagRunConfigResolver
+from llm_benchmark.run_artifacts import RunArtifactReader
 from llm_benchmark.run_preflight import RunPreflightService
 from llm_benchmark.run_resolution import RegisteredRunConfigResolver
 
@@ -29,6 +30,10 @@ def get_registry(request: Request) -> RegistryRepositories:
             registry = request.app.state.registry_factory()
             request.app.state.registry = registry
     return registry
+
+
+def get_artifact_reader(request: Request) -> RunArtifactReader:
+    return RunArtifactReader(request.app.state.run_output_root)
 
 
 def get_dataset_ingestion_service(

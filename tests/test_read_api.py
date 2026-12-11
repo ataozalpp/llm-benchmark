@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 
-from llm_benchmark.api import create_app
+from llm_benchmark import run_artifacts, trace
+from llm_benchmark.api import create_app, trace_schemas
 from llm_benchmark.config import load_config
 from llm_benchmark.db.registry import create_registry_repositories
 from llm_benchmark.runner import run_benchmark
@@ -102,8 +105,12 @@ def queue_run(
     name: str = "run",
     config: dict[str, Any] | None = None,
     sample_count: int = 3,
+    artifact_directory: str | Path | None = None,
 ):
     rag = task_type == "rag"
+    # A queued run records the output root itself until its directory exists.
+    if artifact_directory is None:
+        artifact_directory = context["output_root"]
     return context["registry"].runs.create_queued(
         experiment_name=name,
         model_id=ids["model"],
@@ -112,7 +119,7 @@ def queue_run(
         config_hash="c" * 64,
         seed=None if rag else 42,
         sample_count=sample_count,
-        artifact_directory=SECRET_DIR,
+        artifact_directory=str(artifact_directory),
         task_type=task_type,
     )
 
@@ -528,6 +535,10 @@ def test_detail_of_queued_run_has_absent_summary(read_api, task_type) -> None:
     assert detail["finished_at"] is None
     assert detail["config_hash"] == "c" * 64
     assert detail["seed"] == (None if task_type == "rag" else 42)
+    # Queued runs record the output root itself: no run directory yet.
+    assert detail["artifacts_status"] == "absent"
+    assert detail["environment"] is None
+    assert detail["identity"] is None
 
 
 def test_detail_of_unknown_run_returns_404(read_api) -> None:
@@ -539,7 +550,10 @@ def test_detail_of_unknown_run_returns_404(read_api) -> None:
 
 def test_detail_hides_error_message_and_artifact_directory(read_api) -> None:
     ids = register(read_api)
-    run = queue_run(read_api, ids)
+    directory = read_api["output_root"] / "failed-run"
+    directory.mkdir(parents=True)
+    write_json(directory / "environment.json", ENVIRONMENT)
+    run = queue_run(read_api, ids, artifact_directory=directory)
     runs = read_api["registry"].runs
     runs.transition_status(run.id, "running")
     runs.transition_status(
@@ -552,8 +566,11 @@ def test_detail_hides_error_message_and_artifact_directory(read_api) -> None:
     assert detail["status"] == "failed"
     assert detail["error_type"] == "ProviderError"
     assert detail["summary_status"] == "absent"
-    for hidden in ("secret detail", "error_message", "artifact_directory", SECRET_DIR):
+    assert detail["artifacts_status"] == "available"
+    assert detail["environment"]["git_commit"] == ENVIRONMENT["git_commit"]
+    for hidden in ("secret detail", "error_message", "artifact_directory", "failed-run"):
         assert hidden not in response.text
+    assert_no_path(response.text, read_api)
 
 
 # --- MCQ summary and rates --------------------------------------------------
@@ -634,9 +651,12 @@ def test_mcq_detail_reports_stored_rates_with_explicit_denominators(read_api) ->
 
 
 def _completed_run(
-    context: dict[str, Any], config: dict[str, Any], summary: dict[str, Any]
+    context: dict[str, Any],
+    config: dict[str, Any],
+    summary: dict[str, Any],
+    suffix: str = "",
 ) -> int:
-    ids = register(context)
+    ids = register(context, suffix)
     run = queue_run(context, ids, config=config)
     complete(context, run.id, summary=summary)
     return run.id
@@ -871,3 +891,645 @@ def test_run_detail_schema_is_a_strict_discriminated_union() -> None:
     assert set(rag_summary_schema["required"]) == set(
         rag_summary_schema["properties"]
     )
+
+
+# --- Environment and identity from artifacts --------------------------------
+
+GOLDEN_TRACES = Path("tests/fixtures/traces")
+ENVIRONMENT = {
+    "python_version": "3.12.7 (main) [MSC v.1941 64 bit (AMD64)]",
+    "python_implementation": "CPython",
+    "operating_system": "Windows-11-10.0.22621-SP0",
+    "project_version": "0.1.0",
+    "git_commit": "0123456789abcdef0123456789abcdef01234567",
+    "git_dirty": False,
+    "git_commit_source": "git",
+    "runtime_packages": ["fastapi==0.119.1", "pydantic==2.13.4"],
+    "pyproject_sha256": "e" * 64,
+}
+RAG_MANIFEST = {
+    "corpus_hash": "1" * 64,
+    "suite_hash": "2" * 64,
+    "retriever_profile_hash": "3" * 64,
+    "context_policy_version": "rag-context-v1",
+    "prompt_version": "rag-grounded-json-v2",
+    "generation_config_hash": "4" * 64,
+    "evaluation_config_hash": "5" * 64,
+    "evaluator_version": "rag-evaluator-v3",
+    "run_fingerprint": "6" * 64,
+    "artifact_schema_version": 2,
+    "run_id": "f" * 32,
+    "suite_id": "synthetic-suite",
+    "retriever_profile": {"retriever": "bm25", "secret_profile_detail": True},
+    "embedding_runtime": {"model_path": "C:/secret/models"},
+    "scenario_ids": ["q-hidden-scenario-id"],
+    "status": "completed",
+    "trace_status": "complete",
+}
+
+
+def write_json(path: Path, value: Any) -> None:
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def assert_no_path(text: str, context: dict[str, Any]) -> None:
+    """No form of the test's filesystem locations appears in a response."""
+    for location in (context["tmp_path"], context["output_root"]):
+        for form in (str(location), location.as_posix(), json.dumps(str(location))[1:-1]):
+            assert form not in text
+    assert "C:/secret" not in text
+
+
+def artifact_run(
+    context: dict[str, Any],
+    *,
+    task_type: str = "rag",
+    files: dict[str, Any] | None = None,
+    directory: Path | None = None,
+    summary: dict[str, Any] | None = None,
+) -> int:
+    """A completed run whose artifact directory holds ``files``."""
+    if directory is None:
+        directory = context["output_root"] / f"run-{task_type}"
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, content in (files or {}).items():
+        target = directory / name
+        if isinstance(content, Path):
+            shutil.copyfile(content, target)
+        elif isinstance(content, str):
+            target.write_text(content, encoding="utf-8")
+        else:
+            write_json(target, content)
+    run = queue_run(
+        context, register(context), task_type=task_type, artifact_directory=directory
+    )
+    complete(context, run.id, summary=summary)
+    return run.id
+
+
+def get_detail(context: dict[str, Any], run_id: int):
+    response = context["client"].get(f"/api/v1/runs/{run_id}")
+    assert response.status_code == 200
+    return response
+
+
+def test_rag_detail_reads_environment_and_manifest_identity(read_api) -> None:
+    run_id = artifact_run(
+        read_api,
+        files={"environment.json": ENVIRONMENT, "manifest.json": RAG_MANIFEST},
+    )
+
+    response = get_detail(read_api, run_id)
+
+    detail = response.json()
+    assert detail["artifacts_status"] == "available"
+    assert detail["environment"] == ENVIRONMENT
+    assert detail["identity"] == {
+        "run_fingerprint": "6" * 64,
+        "corpus_hash": "1" * 64,
+        "suite_hash": "2" * 64,
+        "retriever_profile_hash": "3" * 64,
+        "context_policy_version": "rag-context-v1",
+        "prompt_version": "rag-grounded-json-v2",
+        "generation_config_hash": "4" * 64,
+        "evaluation_config_hash": "5" * 64,
+        "evaluator_version": "rag-evaluator-v3",
+        "artifact_schema_version": 2,
+        "suite_id": "synthetic-suite",
+        "manifest_status": "completed",
+        "trace_status": "complete",
+        "artifact_run_id": "f" * 32,
+    }
+    for hidden in ("secret_profile_detail", "q-hidden-scenario-id", "model_path"):
+        assert hidden not in response.text
+    assert_no_path(response.text, read_api)
+
+
+def test_detail_of_old_environment_without_commit_source_is_null(read_api) -> None:
+    old = {
+        key: value
+        for key, value in ENVIRONMENT.items()
+        if key not in {"git_commit_source", "git_dirty", "git_commit"}
+    }
+    run_id = artifact_run(read_api, files={"environment.json": old})
+
+    environment = get_detail(read_api, run_id).json()["environment"]
+
+    assert environment["git_commit_source"] is None
+    assert environment["git_commit"] is None
+    assert environment["git_dirty"] is None
+    assert environment["python_version"] == ENVIRONMENT["python_version"]
+
+
+def test_detail_with_missing_artifact_files_reports_null_fields(read_api) -> None:
+    run_id = artifact_run(read_api, files={})
+
+    detail = get_detail(read_api, run_id).json()
+
+    assert detail["artifacts_status"] == "available"
+    assert detail["environment"] is None
+    assert detail["identity"] is None
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"environment.json": "{not json", "manifest.json": "[1, 2]"},
+        {
+            "environment.json": {**ENVIRONMENT, "git_dirty": "maybe"},
+            "manifest.json": {**RAG_MANIFEST, "status": "exploded"},
+        },
+    ],
+    ids=["malformed-json", "wrong-types"],
+)
+def test_detail_with_unreadable_artifact_files_reports_null_fields(
+    read_api, files
+) -> None:
+    run_id = artifact_run(read_api, files=files)
+
+    detail = get_detail(read_api, run_id).json()
+
+    assert detail["artifacts_status"] == "available"
+    assert detail["environment"] is None
+    assert detail["identity"] is None
+
+
+def test_detail_with_oversized_artifact_file_reports_null_field(
+    read_api, monkeypatch
+) -> None:
+    monkeypatch.setattr(run_artifacts, "MAX_JSON_BYTES", 16)
+    run_id = artifact_run(read_api, files={"environment.json": ENVIRONMENT})
+
+    detail = get_detail(read_api, run_id).json()
+
+    assert detail["artifacts_status"] == "available"
+    assert detail["environment"] is None
+
+
+def test_detail_of_removed_run_directory_is_absent(read_api) -> None:
+    run = queue_run(
+        read_api,
+        register(read_api),
+        artifact_directory=read_api["output_root"] / "removed-run",
+    )
+
+    detail = get_detail(read_api, run.id).json()
+
+    assert detail["artifacts_status"] == "absent"
+    assert detail["environment"] is None
+
+
+def test_mcq_identity_comes_from_stored_summary(read_api) -> None:
+    config, stored = mock_mcq_run(read_api["tmp_path"])
+    run_id = _completed_run(read_api, config, stored)
+
+    detail = get_detail(read_api, run_id).json()
+
+    assert detail["identity"] == {
+        "run_fingerprint": stored["run_fingerprint"],
+        "fingerprint_version": stored["fingerprint_version"],
+        "resolved_config_hash": stored["resolved_config_hash"],
+        "dataset_manifest_hash": stored["dataset_manifest_hash"],
+        "prompt_template_hash": stored["prompt_template_hash"],
+        "prompt_version": config["evaluation"]["prompt_version"],
+        "parser_version": stored["parser_version"],
+        "evaluator_version": stored["evaluator_version"],
+    }
+    assert detail["identity"]["fingerprint_version"] == 2
+
+    # Runs recorded before fingerprints were versioned have no version.
+    legacy = {k: v for k, v in stored.items() if k != "fingerprint_version"}
+    legacy_detail = get_detail(read_api, _completed_run(read_api, config, legacy, "-legacy"))
+    assert legacy_detail.json()["identity"]["fingerprint_version"] is None
+    assert legacy_detail.json()["identity"]["run_fingerprint"] == (
+        stored["run_fingerprint"]
+    )
+
+
+# --- Path containment --------------------------------------------------------
+
+
+def escaping_directory(context: dict[str, Any], kind: str) -> tuple[Path, str]:
+    """An artifact directory outside the root holding valid artifacts.
+
+    Returns the directory the run records and the location it resolves to.
+    """
+    outside = context["tmp_path"] / "outside-root"
+    outside.mkdir(exist_ok=True)
+    write_json(outside / "environment.json", ENVIRONMENT)
+    write_json(outside / "manifest.json", RAG_MANIFEST)
+    shutil.copyfile(GOLDEN_TRACES / "rag_golden.jsonl", outside / "trace.jsonl")
+    if kind == "dotdot":
+        return context["output_root"] / ".." / "outside-root", "outside-root"
+    return outside, "outside-root"
+
+
+@pytest.mark.parametrize("kind", ["dotdot", "absolute"])
+def test_artifact_directory_outside_root_is_rejected(read_api, kind) -> None:
+    read_api["output_root"].mkdir(parents=True)
+    directory, marker = escaping_directory(read_api, kind)
+    run = queue_run(
+        read_api, register(read_api), task_type="rag", artifact_directory=directory
+    )
+    complete(read_api, run.id, summary=None)
+    client = read_api["client"]
+
+    detail_response = get_detail(read_api, run.id)
+    trace_response = client.get(f"/api/v1/runs/{run.id}/trace")
+
+    detail = detail_response.json()
+    assert detail["artifacts_status"] == "rejected"
+    assert detail["environment"] is None
+    assert detail["identity"] is None
+    assert trace_response.status_code == 409
+    assert trace_response.json() == {
+        "detail": "Run artifact location was rejected",
+        "code": "artifact_path_rejected",
+        "found_schema_version": None,
+    }
+    for response in (detail_response, trace_response):
+        assert marker not in response.text
+        assert_no_path(response.text, read_api)
+
+
+def symlink_or_skip(link: Path, target: Path, *, directory: bool = False) -> None:
+    try:
+        os.symlink(target, link, target_is_directory=directory)
+    except (OSError, NotImplementedError) as error:
+        pytest.skip(f"symlinks are unavailable here: {type(error).__name__}")
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_symlink_escaping_the_root_is_rejected(read_api, kind) -> None:
+    root = read_api["output_root"]
+    root.mkdir(parents=True)
+    outside, _ = escaping_directory(read_api, "absolute")
+    if kind == "file":
+        directory = root / "linked-files"
+        directory.mkdir()
+        for name in ("environment.json", "manifest.json", "trace.jsonl"):
+            symlink_or_skip(directory / name, outside / name)
+    else:
+        directory = root / "linked-directory"
+        symlink_or_skip(directory, outside, directory=True)
+    run = queue_run(
+        read_api, register(read_api), task_type="rag", artifact_directory=directory
+    )
+
+    detail_response = get_detail(read_api, run.id)
+    trace_response = read_api["client"].get(f"/api/v1/runs/{run.id}/trace")
+
+    detail = detail_response.json()
+    assert detail["artifacts_status"] == "rejected"
+    assert detail["environment"] is None
+    assert detail["identity"] is None
+    assert trace_response.status_code == 409
+    assert trace_response.json()["code"] == "artifact_path_rejected"
+    for response in (detail_response, trace_response):
+        assert "outside-root" not in response.text
+        assert_no_path(response.text, read_api)
+
+
+def test_artifact_reader_only_opens_fixed_file_names(tmp_path) -> None:
+    reader = run_artifacts.RunArtifactReader(tmp_path)
+    (tmp_path / "run").mkdir()
+
+    with pytest.raises(ValueError):
+        reader.file(str(tmp_path / "run"), "summary.json")
+    with pytest.raises(ValueError):
+        reader.file(str(tmp_path / "run"), "../environment.json")
+
+
+# --- GET /api/v1/runs/{id}/trace ---------------------------------------------
+
+
+def golden_events(name: str) -> list[dict[str, Any]]:
+    lines = (GOLDEN_TRACES / name).read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+def trace_run(
+    context: dict[str, Any], task_type: str, content: Path | str
+) -> int:
+    return artifact_run(context, task_type=task_type, files={"trace.jsonl": content})
+
+
+@pytest.mark.parametrize(
+    ("task_type", "fixture"),
+    [("multiple_choice", "mcq_golden.jsonl"), ("rag", "rag_golden.jsonl")],
+)
+def test_trace_returns_golden_events_in_order(read_api, task_type, fixture) -> None:
+    run_id = trace_run(read_api, task_type, GOLDEN_TRACES / fixture)
+    expected = golden_events(fixture)
+
+    response = read_api["client"].get(f"/api/v1/runs/{run_id}/trace")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["task_type"] == task_type
+    assert body["schema_version"] == 2
+    assert body["total"] == len(expected)
+    assert body["limit"] == 500
+    assert body["offset"] == 0
+    assert body["events"] == expected
+
+
+def test_trace_pages_with_limit_and_offset(read_api) -> None:
+    run_id = trace_run(read_api, "multiple_choice", GOLDEN_TRACES / "mcq_golden.jsonl")
+    expected = golden_events("mcq_golden.jsonl")
+
+    body = (
+        read_api["client"]
+        .get(f"/api/v1/runs/{run_id}/trace", params={"limit": 7, "offset": 5})
+        .json()
+    )
+
+    assert body["total"] == len(expected)
+    assert (body["limit"], body["offset"]) == (7, 5)
+    assert body["events"] == expected[5:12]
+
+
+def test_trace_sample_id_filter_counts_only_that_case(read_api) -> None:
+    run_id = trace_run(read_api, "rag", GOLDEN_TRACES / "rag_golden.jsonl")
+    events = golden_events("rag_golden.jsonl")
+    sample_id = events[0]["sample_id"]
+    filtered = [event for event in events if event["sample_id"] == sample_id]
+    assert 2 < len(filtered) < len(events)
+    client = read_api["client"]
+
+    body = client.get(
+        f"/api/v1/runs/{run_id}/trace",
+        params={"sample_id": sample_id, "limit": 2, "offset": 1},
+    ).json()
+
+    assert body["total"] == len(filtered)
+    assert body["events"] == filtered[1:3]
+    assert {event["sample_id"] for event in body["events"]} == {sample_id}
+
+    unknown = client.get(
+        f"/api/v1/runs/{run_id}/trace", params={"sample_id": "no-such-case"}
+    ).json()
+    assert unknown["total"] == 0
+    assert unknown["events"] == []
+
+
+@pytest.mark.parametrize(
+    "params", [{"limit": 0}, {"limit": 1001}, {"offset": -1}, {"sample_id": ""}]
+)
+def test_trace_rejects_invalid_query_parameters(read_api, params) -> None:
+    run_id = trace_run(read_api, "rag", GOLDEN_TRACES / "rag_golden.jsonl")
+
+    response = read_api["client"].get(f"/api/v1/runs/{run_id}/trace", params=params)
+
+    assert response.status_code == 422
+
+
+def test_trace_of_unknown_run_returns_404(read_api) -> None:
+    response = read_api["client"].get("/api/v1/runs/999999/trace")
+
+    assert response.status_code == 404
+    assert response.json()["record_id"] == 999999
+
+
+TRACE_NOT_FOUND = {"detail": "Run has no trace", "code": "trace_not_found"}
+
+
+def test_trace_of_queued_run_returns_trace_not_found(read_api) -> None:
+    run = queue_run(read_api, register(read_api), task_type="rag")
+
+    response = read_api["client"].get(f"/api/v1/runs/{run.id}/trace")
+
+    assert response.status_code == 404
+    assert response.json() == TRACE_NOT_FOUND
+    assert_no_path(response.text, read_api)
+
+
+def test_trace_missing_from_run_directory_returns_trace_not_found(read_api) -> None:
+    run_id = artifact_run(read_api, files={"environment.json": ENVIRONMENT})
+
+    response = read_api["client"].get(f"/api/v1/runs/{run_id}/trace")
+
+    assert response.status_code == 404
+    assert response.json() == TRACE_NOT_FOUND
+    assert_no_path(response.text, read_api)
+
+
+def jsonl(events: list[dict[str, Any]]) -> str:
+    return "".join(json.dumps(event) + "\n" for event in events)
+
+
+def _legacy_without_version(event: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in event.items() if key != "schema_version"}
+
+
+@pytest.mark.parametrize(
+    ("legacy", "found"),
+    [
+        (_legacy_without_version, None),
+        (lambda event: {**event, "schema_version": 1}, 1),
+        (lambda event: {**event, "schema_version": "2"}, None),
+    ],
+    ids=["no-schema-version", "schema-version-1", "string-version"],
+)
+def test_legacy_trace_is_rejected_with_409(read_api, legacy, found) -> None:
+    events = golden_events("rag_golden.jsonl")
+    # Valid version-2 lines first: the whole file is checked, never served in part.
+    events[3] = legacy(events[3])
+    run_id = trace_run(read_api, "rag", jsonl(events))
+
+    response = read_api["client"].get(
+        f"/api/v1/runs/{run_id}/trace", params={"limit": 2}
+    )
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "Run trace uses an unsupported schema version; only version 2 is served",
+        "code": "unsupported_trace_schema_version",
+        "found_schema_version": found,
+    }
+    assert_no_path(response.text, read_api)
+
+
+def _with_data(**changes: Any):
+    def change(event: dict[str, Any]) -> dict[str, Any]:
+        return {**event, "data": {**event["data"], **changes}}
+
+    return change
+
+
+def _without_data_field(event: dict[str, Any]) -> dict[str, Any]:
+    data = dict(event["data"])
+    data.pop(next(iter(data)))
+    return {**event, "data": data}
+
+
+@pytest.mark.parametrize(
+    ("task_type", "content"),
+    [
+        ("rag", "{not json\n"),
+        ("rag", "[1, 2]\n"),
+        ("rag", b"\xff\xfe"),
+        ("multiple_choice", GOLDEN_TRACES / "rag_golden.jsonl"),
+        ("rag", GOLDEN_TRACES / "mcq_golden.jsonl"),
+        ("rag", GOLDEN_TRACES / "tool_golden.jsonl"),
+        ("rag", _with_data(secret_field="x")),
+        ("rag", _without_data_field),
+        ("rag", lambda event: {**event, "unexpected": 1}),
+        ("rag", lambda event: {**event, "sequence": 0}),
+        ("rag", _with_data(provider=7)),
+    ],
+    ids=[
+        "malformed-json",
+        "not-an-object",
+        "not-utf8",
+        "rag-events-in-mcq-run",
+        "mcq-events-in-rag-run",
+        "tool-events-in-rag-run",
+        "extra-payload-field",
+        "missing-payload-field",
+        "extra-envelope-field",
+        "invalid-sequence",
+        "wrong-payload-type",
+    ],
+)
+def test_unreadable_trace_is_rejected_with_409(read_api, task_type, content) -> None:
+    if callable(content):
+        events = golden_events("rag_golden.jsonl")
+        events[0] = content(events[0])
+        content = jsonl(events)
+    run_id = artifact_run(read_api, task_type=task_type, files={})
+    directory = read_api["output_root"] / f"run-{task_type}"
+    target = directory / "trace.jsonl"
+    if isinstance(content, bytes):
+        target.write_bytes(content)
+    elif isinstance(content, Path):
+        shutil.copyfile(content, target)
+    else:
+        target.write_text(content, encoding="utf-8")
+
+    response = read_api["client"].get(f"/api/v1/runs/{run_id}/trace")
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "Run trace is unreadable",
+        "code": "trace_unreadable",
+        "found_schema_version": None,
+    }
+    assert_no_path(response.text, read_api)
+
+
+def test_oversized_trace_is_rejected_with_409(read_api, monkeypatch) -> None:
+    monkeypatch.setattr(run_artifacts, "MAX_TRACE_BYTES", 1024)
+    run_id = trace_run(read_api, "rag", GOLDEN_TRACES / "rag_golden.jsonl")
+
+    response = read_api["client"].get(f"/api/v1/runs/{run_id}/trace")
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "Run trace exceeds the read limit",
+        "code": "trace_too_large",
+        "found_schema_version": None,
+    }
+    assert_no_path(response.text, read_api)
+
+
+# --- Trace models stay in step with llm_benchmark.trace ---------------------
+
+API_TRACE_PAYLOADS = {
+    trace_schemas.ScenarioStartedData: trace.ScenarioStarted,
+    trace_schemas.RetrievalQueryData: trace.RetrievalQuery,
+    trace_schemas.RetrievalResultData: trace.RetrievalResult,
+    trace_schemas.McqModelRequestData: trace.McqModelRequest,
+    trace_schemas.RagModelRequestData: trace.RagModelRequest,
+    trace_schemas.McqModelResponseData: trace.McqModelResponse,
+    trace_schemas.RagModelResponseData: trace.RagModelResponse,
+    trace_schemas.RagFinalAnswerData: trace.RagFinalAnswer,
+    trace_schemas.McqEvaluationData: trace.McqEvaluation,
+    trace_schemas.RagEvaluationData: trace.RagEvaluation,
+    trace_schemas.McqScenarioCompletedData: trace.McqScenarioCompleted,
+    trace_schemas.ScenarioCompletedData: trace.ScenarioCompleted,
+    trace_schemas.TraceErrorData: trace.TraceError,
+}
+JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean"}
+
+
+@pytest.mark.parametrize(
+    "api_model", list(API_TRACE_PAYLOADS), ids=lambda model: model.__name__
+)
+def test_trace_payload_models_match_trace_payload_fields(api_model) -> None:
+    payload = API_TRACE_PAYLOADS[api_model]
+    hints = trace._payload_field_kinds(payload)
+    properties = api_model.model_json_schema()["properties"]
+    required = api_model.model_json_schema()["required"]
+
+    assert tuple(api_model.model_fields) == trace.payload_fields(payload)
+    assert set(required) == set(api_model.model_fields)
+    for name, scalar, nonnegative in hints:
+        branches = properties[name]["anyOf"]
+        assert {"type": "null"} in branches
+        (value,) = [branch for branch in branches if branch != {"type": "null"}]
+        assert value["type"] == JSON_TYPES[scalar]
+        assert value.get("minimum") == (0 if nonnegative else None)
+
+
+@pytest.mark.parametrize(
+    ("family", "union"),
+    [
+        (trace.TraceFamily.MCQ, trace_schemas.McqTraceEvent),
+        (trace.TraceFamily.RAG, trace_schemas.RagTraceEvent),
+    ],
+)
+def test_trace_event_unions_cover_exactly_the_family_payloads(family, union) -> None:
+    expected = {
+        (event_type.value, payload)
+        for event_type in trace.TraceEventType
+        for payload in trace.allowed_payloads(event_type)
+        if family in payload.families
+    }
+    members = get_args(get_args(union)[0])
+    actual = {
+        (
+            get_args(member.model_fields["event_type"].annotation)[0],
+            API_TRACE_PAYLOADS[member.model_fields["data"].annotation],
+        )
+        for member in members
+    }
+
+    assert actual == expected
+    assert len(members) == len(expected)
+    envelope = set(trace_schemas.TraceEventBase.model_fields) | {"event_type", "data"}
+    assert envelope == set(trace.TRACE_EVENT_FIELDS)
+
+
+def test_every_payload_class_is_mirrored_or_tool_only() -> None:
+    mirrored = set(API_TRACE_PAYLOADS.values())
+    for payload in trace.all_payload_types():
+        if payload not in mirrored:
+            assert payload.families == frozenset({trace.TraceFamily.TOOL})
+
+
+def test_trace_schema_is_a_strict_discriminated_union_in_openapi() -> None:
+    schema = create_app(embedding_profiles={}).openapi()
+    route = schema["paths"]["/api/v1/runs/{run_id}/trace"]["get"]
+    ok = route["responses"]["200"]["content"]["application/json"]["schema"]
+    conflict = route["responses"]["409"]["content"]["application/json"]["schema"]
+    components = schema["components"]["schemas"]
+
+    assert ok["discriminator"]["propertyName"] == "task_type"
+    assert set(ok["discriminator"]["mapping"]) == {"multiple_choice", "rag"}
+    assert conflict == {"$ref": "#/components/schemas/TraceConflictBody"}
+    for name in ("McqRunTrace", "RagRunTrace"):
+        events = components[name]["properties"]["events"]["items"]
+        assert events["discriminator"]["propertyName"] == "event_type"
+    trace_names = {
+        name
+        for name in components
+        if name.endswith(("Event", "Data", "RunTrace")) or name == "TraceConflictBody"
+    }
+    assert len(trace_names) == 13 + 13 + 2 + 1
+    for name in trace_names:
+        assert components[name]["additionalProperties"] is False
+    for name in ("McqRunDetail", "RagRunDetail", "RunEnvironment", "McqRunIdentity",
+                 "RagRunIdentity"):
+        assert components[name]["additionalProperties"] is False
+    assert not [name for name in components if "-" in name]

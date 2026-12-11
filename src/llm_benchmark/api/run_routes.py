@@ -5,13 +5,16 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import TypeAdapter, ValidationError
 
 from llm_benchmark.application import BenchmarkApplicationService
 from llm_benchmark.db.registry import RegistryRepositories
+from llm_benchmark.run_artifacts import RunArtifactReader, TraceUnreadableError
 from llm_benchmark.run_preflight import RunPreflightService
 from llm_benchmark.run_resolution import RegisteredRunConfigResolver, RunConfigRequest
 
 from .app_dependencies import (
+    get_artifact_reader,
     get_benchmark_service,
     get_registry,
     get_run_config_resolver,
@@ -28,6 +31,19 @@ from .schemas import (
     RunTaskType,
     SampleResultResponse,
 )
+from .trace_schemas import (
+    McqRunTrace,
+    McqTraceEvent,
+    RagRunTrace,
+    RagTraceEvent,
+    RunTrace,
+    TraceConflictBody,
+)
+
+TRACE_MAX_LIMIT = 1000
+TRACE_DEFAULT_LIMIT = 500
+_MCQ_EVENTS = TypeAdapter(list[McqTraceEvent])
+_RAG_EVENTS = TypeAdapter(list[RagTraceEvent])
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -93,11 +109,52 @@ def list_runs(
 
 @router.get("/{run_id}", response_model=RunDetail)
 def get_run(
-    run_id: int, registry: RegistryRepositories = Depends(get_registry)
+    run_id: int,
+    registry: RegistryRepositories = Depends(get_registry),
+    reader: RunArtifactReader = Depends(get_artifact_reader),
 ) -> RunDetail:
-    """One run with its typed summary and a config view without URLs, paths or
-    credential names."""
-    return build_run_detail(registry.runs.get_detail(run_id))
+    """One run with its typed summary, a config view without URLs, paths or
+    credential names, and environment and identity read from its artifacts."""
+    return build_run_detail(registry.runs.get_detail(run_id), reader)
+
+
+@router.get(
+    "/{run_id}/trace",
+    response_model=RunTrace,
+    responses={
+        404: {"description": "Unknown run (record_id) or no trace (trace_not_found)"},
+        409: {"model": TraceConflictBody},
+    },
+)
+def get_run_trace(
+    run_id: int,
+    registry: RegistryRepositories = Depends(get_registry),
+    reader: RunArtifactReader = Depends(get_artifact_reader),
+    limit: Annotated[int, Query(ge=1, le=TRACE_MAX_LIMIT)] = TRACE_DEFAULT_LIMIT,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    sample_id: Annotated[str | None, Query(min_length=1, max_length=256)] = None,
+) -> RunTrace:
+    """Trace events (schema version 2) in recorded order. ``total`` counts the
+    events left after the ``sample_id`` filter; paging applies after it."""
+    record = registry.runs.get_detail(run_id)
+    records = reader.read_trace_records(record.artifact_directory)
+    rag = record.task_type.value == "rag"
+    try:
+        events = (_RAG_EVENTS if rag else _MCQ_EVENTS).validate_python(records)
+    except ValidationError:
+        raise TraceUnreadableError("trace does not match its family") from None
+    if sample_id is not None:
+        events = [event for event in events if event.sample_id == sample_id]
+    page = {
+        "schema_version": 2,
+        "total": len(events),
+        "limit": limit,
+        "offset": offset,
+        "events": events[offset : offset + limit],
+    }
+    if rag:
+        return RagRunTrace(task_type="rag", **page)
+    return McqRunTrace(task_type="multiple_choice", **page)
 
 
 @router.get("/{run_id}/results", response_model=list[SampleResultResponse])

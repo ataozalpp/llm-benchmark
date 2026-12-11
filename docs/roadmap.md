@@ -161,6 +161,13 @@ Driven by the [API gap analysis](#api-gap-analysis) below. Suggested split:
    version 2, and version 3 (adds `answer_contains_reference` and
    `abstention_attempted`). `RagRunSummary` must accept all three, keyed on
    `summary_schema_version` (absent means 1), rather than rejecting older runs.
+   **Done in `feature/api-read-for-ui`** for MCQ and RAG (`ToolRunSummary`
+   waits for PR 2): `GET /api/v1/runs` (offset pagination, `task_type`/
+   `status`/`model_id` filters, `total`), typed `RunDetail` with safe config,
+   environment and identity, `GET /api/v1/runs/{id}/trace` (409 for legacy and
+   unreadable traces), CORS from `LLM_BENCHMARK_CORS_ORIGINS` (`GET`/`POST`),
+   `GET /health`; no migration. See
+   [Read API for the results UI](architecture.md#read-api-for-the-results-ui).
 2. **`tool_use` task type:** API/worker execution with a server-controlled
    builtin toolset (MCP stays disabled over the API), resolver/preflight/
    dispatcher pattern, migration + PostgreSQL test, results route.
@@ -196,7 +203,9 @@ Driven by the [API gap analysis](#api-gap-analysis) below. Suggested split:
 ## API gap analysis
 
 Snapshot of `src/llm_benchmark/api/` on 2026-12-09, against the UI screens of
-step 3. All routes are under `/api/v1`.
+step 3. All routes are under `/api/v1`. PR 1 (`feature/api-read-for-ui`)
+closed the run list, run detail, trace timeline and CORS rows; the case-detail
+filters, tool runs and comparison rows remain.
 
 ### Existing endpoints
 
@@ -207,14 +216,14 @@ step 3. All routes are under `/api/v1`.
 | Datasets | `POST/GET /datasets`, `GET/PATCH/DELETE /datasets/{id}`, `POST /datasets/upload` | Content-addressed upload |
 | MCQ runs | `POST /runs`, `GET /runs`, `GET /runs/{id}`, `GET /runs/{id}/results` | `results` returns 409 for RAG runs |
 | RAG runs | `POST /rag-runs`, `GET /rag-runs/{id}/results` | Run itself is read via `/runs/{id}` |
-| Other | `/docs`, `/openapi.json` (FastAPI) | No CORS middleware, no health route (`GET /health` planned in PR 1) |
+| Other | `/docs`, `/openapi.json` (FastAPI) | No CORS middleware, no health route (both added in PR 1) |
 
 ### Gaps per UI screen
 
 | Screen | Missing | Planned fix (step 2 PR) |
 |---|---|---|
 | Run list | `GET /runs` returns every run unfiltered and unpaginated, with full `summary` per row; no filter by `task_type`, `status`, `model_id`, `dataset_id`, `experiment_name`; no sort or total count | Compact list item + `limit`/`offset` (or cursor), filters, `total` (PR 1) |
-| Run detail | `RunResponse` hides `resolved_config_json` (needs a safe view without URLs/paths), environment (`environment.json`: `git_commit`, `git_dirty`, packages) and identity (RAG manifest hashes + `run_fingerprint`; MCQ has only `config_hash`); `summary` is an untyped `dict`, so generated TS types are `any`; `task_type` literal lacks `tool_use` | Detail schema with safe config, environment and identity read from the run's artifacts (path containment checked); typed per-family summary models (PR 1) |
+| Run detail | `RunResponse` (removed in PR 1) hid `resolved_config_json` (needs a safe view without URLs/paths), environment (`environment.json`: `git_commit`, `git_dirty`, packages) and identity (RAG manifest hashes + `run_fingerprint`; MCQ has only `config_hash`); `summary` is an untyped `dict`, so generated TS types are `any`; `task_type` literal lacks `tool_use` | Detail schema with safe config, environment and identity read from the run's artifacts (path containment checked); typed per-family summary models (PR 1) |
 | Case detail | No single-case route; MCQ and RAG results are separate unpaginated lists with different shapes; RAG rows lack `scenario_type` (step 1) | Add `scenario_type` to RAG results; optional `status`/`failure_code`/`scenario_type` filters; per-case detail can stay client-side because API runs are capped at 100 samples (PR 1) |
 | Trace timeline | No endpoint; `trace.jsonl` exists only in the artifact directory | `GET /runs/{id}/trace` (optionally `?case_id=`) streams validated v2 events; 404 when absent; explicit "unsupported trace schema version" for legacy v1 (PR 1) |
 | Tool runs | No `tool_use` task type, executor, results storage or routes; tool suites are CLI-only | Task type + migration, builtin toolset only, results route (PR 2) |

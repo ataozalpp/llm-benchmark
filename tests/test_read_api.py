@@ -14,7 +14,7 @@ from alembic.config import Config
 from fastapi.testclient import TestClient
 
 from llm_benchmark import run_artifacts, trace
-from llm_benchmark.api import create_app, trace_schemas
+from llm_benchmark.api import cors, create_app, trace_schemas
 from llm_benchmark.config import load_config
 from llm_benchmark.db.registry import create_registry_repositories
 from llm_benchmark.runner import run_benchmark
@@ -1533,3 +1533,188 @@ def test_trace_schema_is_a_strict_discriminated_union_in_openapi() -> None:
                  "RagRunIdentity"):
         assert components[name]["additionalProperties"] is False
     assert not [name for name in components if "-" in name]
+
+
+# --- CORS -------------------------------------------------------------------
+
+
+def cors_client(origins: tuple[str, ...] | None = None) -> TestClient:
+    return TestClient(create_app(embedding_profiles={}, cors_origins=origins))
+
+
+def preflight(client: TestClient, origin: str, method: str):
+    return client.options(
+        "/api/v1/runs",
+        headers={"Origin": origin, "Access-Control-Request-Method": method},
+    )
+
+
+def test_cors_allows_the_default_ui_origin() -> None:
+    client = cors_client()
+    response = client.get("/health", headers={"Origin": "http://localhost:5173"})
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+    assert "access-control-allow-credentials" not in response.headers
+
+
+def test_cors_does_not_echo_an_unlisted_origin() -> None:
+    client = cors_client()
+    response = client.get("/health", headers={"Origin": "http://evil.example"})
+    assert response.status_code == 200
+    assert "access-control-allow-origin" not in response.headers
+    rejected = preflight(client, "http://evil.example", "GET")
+    assert rejected.status_code == 400
+    assert "access-control-allow-origin" not in rejected.headers
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_cors_preflight_allows_get_and_post(method: str) -> None:
+    response = preflight(cors_client(), "http://localhost:5173", method)
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+    assert response.headers["access-control-allow-methods"] == "GET, POST"
+
+
+@pytest.mark.parametrize("method", ["PATCH", "DELETE", "PUT"])
+def test_cors_preflight_rejects_other_methods(method: str) -> None:
+    response = preflight(cors_client(), "http://localhost:5173", method)
+    # Starlette answers a disallowed method with 400; the advertised methods
+    # never include it, so the browser blocks the actual request.
+    assert response.status_code == 400
+    assert response.text == "Disallowed CORS method"
+    assert method not in response.headers["access-control-allow-methods"]
+
+
+def test_cors_origins_come_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        cors.CORS_ORIGINS_ENV, "https://ui.example:8443, http://127.0.0.1:5173"
+    )
+    client = cors_client()
+    for origin in ("https://ui.example:8443", "http://127.0.0.1:5173"):
+        response = client.get("/health", headers={"Origin": origin})
+        assert response.headers["access-control-allow-origin"] == origin
+    default = client.get("/health", headers={"Origin": "http://localhost:5173"})
+    assert "access-control-allow-origin" not in default.headers
+
+
+def test_blank_cors_environment_uses_the_default() -> None:
+    assert cors.cors_origins_from_env({cors.CORS_ORIGINS_ENV: " "}) == (
+        "http://localhost:5173",
+    )
+    assert cors.cors_origins_from_env({}) == ("http://localhost:5173",)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "*",
+        "http://*.example",
+        "http://localhost:5173,*",
+        "localhost:5173",
+        "ftp://localhost",
+        "http://localhost:5173/",
+        "http://localhost:5173/ui",
+        "http://localhost:5173?x=1",
+        "http://user:pass@localhost:5173",
+        "http://localhost:99999",
+        "http://localhost:5173,",
+        "http://",
+    ],
+)
+def test_invalid_cors_origins_fail_at_startup(
+    value: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(cors.CORS_ORIGINS_ENV, value)
+    with pytest.raises(ValueError):
+        create_app(embedding_profiles={})
+
+
+@pytest.mark.parametrize("origins", [("*",), ("http://localhost:5173/",), ()])
+def test_invalid_explicit_cors_origins_fail_at_startup(
+    origins: tuple[str, ...],
+) -> None:
+    with pytest.raises(ValueError):
+        create_app(embedding_profiles={}, cors_origins=origins)
+
+
+# --- Health -----------------------------------------------------------------
+
+
+def test_health_is_a_liveness_check_without_the_database() -> None:
+    def no_registry():
+        raise AssertionError("health must not open the registry")
+
+    client = TestClient(
+        create_app(registry_factory=no_registry, embedding_profiles={})
+    )
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+    assert client.get("/api/v1/health").status_code == 404
+
+
+# --- OpenAPI ----------------------------------------------------------------
+
+
+READ_OPERATIONS = [
+    ("/health", "get"),
+    ("/api/v1/runs", "get"),
+    ("/api/v1/runs/{run_id}", "get"),
+    ("/api/v1/runs/{run_id}/trace", "get"),
+    ("/api/v1/runs", "post"),
+    ("/api/v1/rag-runs", "post"),
+]
+
+
+def _reachable_schemas(document: dict[str, Any], roots: list[Any]) -> set[str]:
+    components = document["components"]["schemas"]
+    seen: set[str] = set()
+    stack = list(roots)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str):
+                name = ref.rsplit("/", 1)[-1]
+                if name not in seen:
+                    seen.add(name)
+                    stack.append(components[name])
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return seen
+
+
+def _assert_no_open_schema(node: Any, where: str) -> None:
+    if isinstance(node, dict):
+        assert node != {}, f"bare {{}} schema in {where}"
+        assert node.get("additionalProperties", False) is not True, where
+        assert node.get("additionalProperties") != {}, where
+        if node.get("type") == "object" and "properties" in node:
+            assert node.get("additionalProperties") is False, where
+        for key, value in node.items():
+            if key in {"example", "examples", "default", "const", "enum"}:
+                continue
+            _assert_no_open_schema(value, where)
+    elif isinstance(node, list):
+        for item in node:
+            _assert_no_open_schema(item, where)
+
+
+def test_read_api_response_schemas_are_closed_for_openapi_typescript() -> None:
+    document = create_app(embedding_profiles={}).openapi()
+    roots = []
+    for path, method in READ_OPERATIONS:
+        operation = document["paths"][path][method]
+        for code, response in operation["responses"].items():
+            if code == "422":
+                continue
+            schema = response.get("content", {}).get("application/json", {})
+            assert code != "200" or schema, f"{method} {path} has no 200 schema"
+            roots.append(schema.get("schema", {}))
+    names = _reachable_schemas(document, roots)
+    assert "HealthResponse" in names and "RunListPage" in names
+    for name in sorted(names):
+        assert "-" not in name, name
+        _assert_no_open_schema(document["components"]["schemas"][name], name)

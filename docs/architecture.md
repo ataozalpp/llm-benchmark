@@ -53,6 +53,8 @@ The implementation currently provides two execution paths:
 | Worker | `src/llm_benchmark/worker.py` | Atomically claim one queued run, execute it outside the API request, and poll without busy waiting |
 | Comparison service | `src/llm_benchmark/comparison.py` | Read two completed runs through reader protocols, validate strict comparability, and return immutable comparisons |
 | FastAPI boundary | `src/llm_benchmark/api/` | Strict schemas, dependency wiring, thin CRUD and Run routes, safe HTTP errors |
+| Read API views | `src/llm_benchmark/api/run_views.py`, `api/trace_schemas.py`, `api/cors.py` | Typed run list/detail/trace responses for the UI, safe config allowlist, CORS origins from the environment |
+| Run artifact reader | `src/llm_benchmark/run_artifacts.py` | Read `environment.json`, `manifest.json` and `trace.jsonl` of an API run with path containment and size limits |
 
 ## Overall architecture
 
@@ -141,8 +143,10 @@ MCQ, RAG, and tool runs write `trace.jsonl` in one shared schema defined in
 `src/llm_benchmark/trace.py` and persisted through
 `src/llm_benchmark/trace_storage.py`. The trace is diagnostic lifecycle data:
 `results.jsonl` stays the authoritative per-case result and `summary.json` the
-aggregate. Traces are artifact-only; there is no trace table and no trace API
-yet (roadmap 2.5 plans `GET /runs/{id}/trace` reading the artifact).
+aggregate. Traces are artifact-only; there is no trace table. MCQ and RAG API
+runs serve their trace through `GET /api/v1/runs/{id}/trace`, which reads the
+artifact and answers 409 `unsupported_trace_schema_version` for legacy traces
+(see [Trace route](#trace-route)).
 
 ### Versioning and legacy traces
 
@@ -1118,6 +1122,169 @@ bounded CSV or JSONL stream and server-controlled storage behavior, then
 returns the resulting dataset registration. Complete uploaded rows are not
 copied into the registry database.
 
+## Read API for the results UI
+
+The results UI reads registered (API/worker) runs only; CLI runs are not in
+the database. Every response is a strict Pydantic model (`extra="forbid"`, so
+`additionalProperties: false` in OpenAPI) and the per-family unions carry a
+discriminator mapping, so `openapi-typescript` generates no `any`. Route code
+lives in `api/run_routes.py`, the summary/config/identity views in
+`api/run_views.py`, the trace models in `api/trace_schemas.py`, and the
+framework-free artifact reader in `run_artifacts.py`. No migration was needed.
+
+| Route | Response | Notes |
+| --- | --- | --- |
+| `GET /health` | `HealthResponse {status: "ok"}` | Liveness only, outside `/api/v1`; never touches the database |
+| `GET /api/v1/runs` | `RunListPage {items, total, limit, offset}` | `limit` 1–100 (default 50), `offset` ≥ 0, filters `task_type`, `status`, `model_id`; order `created_at DESC, id DESC`; `total` counts every run matching the filters |
+| `GET /api/v1/runs/{id}` | `RunDetail` = `McqRunDetail` \| `RagRunDetail` on `task_type` | 404 for an unknown id |
+| `GET /api/v1/runs/{id}/trace` | `RunTrace` = `McqRunTrace` \| `RagRunTrace` on `task_type` | `limit` 1–1000 (default 500), `offset`, optional `sample_id` |
+| `POST /api/v1/runs`, `POST /api/v1/rag-runs` | `RunListItem` | The untyped `RunResponse` was removed |
+
+`RunListItem` is compact: id, experiment name, task type, status, model
+(`id`, `name`, `model_identifier`), dataset (`id`, `name`), `prompt_version`,
+`retriever` and `k` (RAG only, null for MCQ), `case_count` (the run's
+`sample_count`), `created_at`, `started_at`, `finished_at` (the stored
+`completed_at`) and `error_type`. Summary, config, error message and artifact
+directory are not in the list. Soft-deleted models and datasets still show
+their names.
+
+### Run detail
+
+`RunDetail` adds `config_hash`, `seed`, `summary_status`, `summary`, `config`,
+`artifacts_status`, `environment` and `identity`. `error_message` and the
+artifact directory are never returned.
+
+`summary_status` is `absent` when no summary is stored (queued, running,
+failed), `available` when the stored summary validates, and `unreadable` when
+it matches no supported shape; then `summary` is null and the other sections
+are still returned (no 500).
+
+**RAG summary.** `RagRunSummary` keeps the stored flat shape and accepts every
+stored version; fields a version did not record are null, never derived:
+
+| `summary_schema_version` | `by_scenario_type` | `answer_contains_reference`, `abstention_attempted` |
+| --- | --- | --- |
+| 1 (field absent) | null | null |
+| 2 | required | null (top level and per group) |
+| 3 | required | required (top level and per group) |
+
+Rates are `{numerator, denominator, rate}` (`rate` null when the denominator
+is 0) and means `{mean, measured_case_count, eligible_case_count}`; there is
+no composite score.
+
+**MCQ summary.** `McqRunSummary` has `overall`, `by_model` and
+`by_model_category` (`<model_id>:<category>`) metric blocks. Every rate's
+`rate` is the value stored in the summary, never recomputed; `numerator` and
+`denominator` come from stored counts, and a test checks
+`rate == numerator / denominator` for every rate. Three of the five rates do
+not store their numerator and denominator; the API defines them exactly as
+`metrics.py:summarize` does:
+
+| API field | Stored `rate` | Numerator | Denominator | Numerator/denominator stored |
+| --- | --- | --- | --- | --- |
+| `accuracy` | `accuracy` | `accuracy_numerator` | `accuracy_denominator` | yes |
+| `answered_accuracy` | `answered_accuracy` | `answered_accuracy_numerator` | `answered_accuracy_denominator` | yes |
+| `request_success` | `request_success_rate` | `total_samples − failed_request_count` | `total_samples` | no, from counts |
+| `parse_success` | `parse_success_rate` | `correct_count + incorrect_count` | `total_samples − failed_request_count` | no, from counts |
+| `format_failure` | `format_failure_rate` | `unparseable_count` | `total_samples − failed_request_count` | no, from counts |
+
+Token, reasoning, TTFT, latency and error-type fields keep their stored names;
+missing telemetry is null. The dataset manifest inside the MCQ summary (it
+contains the storage key) is not returned.
+
+### Safe config view
+
+The stored `resolved_config_json` is validated with `RunConfig` or
+`RagRunConfig` and then copied into explicit allowlist models
+(`McqSafeConfig`, `RagSafeConfig`), so a new config field is not exposed until
+it is added on purpose. A config that no longer validates is returned as
+`config: null`. Each view lists what it left out in `redacted_fields`:
+
+| Family | Hidden field | Reason |
+| --- | --- | --- |
+| MCQ | `output_dir` | File path |
+| MCQ | `dataset.path` | File path |
+| MCQ | `dataset.storage_key` | Runtime storage location (`checksum` stays visible) |
+| MCQ | `models[].base_url` | Provider URL |
+| MCQ | `models[].credential_env_var` | Credential variable name |
+| RAG | `suite_path` | File path or storage key |
+| RAG | `output_dir` | File path |
+| RAG | `model.base_url` | Provider URL |
+| RAG | `model.credential_env_var` | Credential variable name |
+
+The endpoint registration's URL is not returned either; the model appears only
+as id, name and identifier.
+
+### Artifacts: containment, environment and identity
+
+`RunArtifactReader` (`run_artifacts.py`) reads only `environment.json`,
+`manifest.json` and `trace.jsonl` from the run's recorded artifact directory
+under the API output root (`outputs/api`). The resolved directory must lie
+inside the resolved root and differ from it; each file is resolved strictly
+and must sit directly in that directory and be a regular file, which also
+rejects a symlink that escapes the root. JSON files are capped at 1 MiB and
+the trace at 16 MiB.
+
+`artifacts_status` is defined at directory level:
+
+- `available`: the run directory exists inside the output root. Individual
+  fields can still be null: `environment` is null when `environment.json` is
+  missing, oversized, malformed or of an unexpected shape, and a RAG
+  `identity` is null when `manifest.json` is.
+- `absent`: there is no run directory yet (a queued or running run records
+  the output root itself) or it was removed.
+- `rejected`: the recorded directory, or a file in it, escapes the output
+  root. File-backed fields are null and the trace route answers 409.
+
+`environment` mirrors `environment.json` (`python_version`,
+`python_implementation`, `operating_system`, `project_version`, `git_commit`,
+`git_dirty`, `git_commit_source`, `pyproject_sha256`, `runtime_packages`);
+`git_commit_source` is null in runs recorded before it existed.
+
+`identity` differs per family:
+
+- RAG identity comes from `manifest.json`: `run_fingerprint`, `corpus_hash`,
+  `suite_hash`, `retriever_profile_hash`, `context_policy_version`,
+  `prompt_version`, `generation_config_hash`, `evaluation_config_hash`,
+  `evaluator_version`, `artifact_schema_version`, `suite_id`,
+  `manifest_status`, `trace_status`, `artifact_run_id`.
+- MCQ runs write no `manifest.json`, so MCQ identity comes from the stored
+  summary in the database: `run_fingerprint`, `fingerprint_version` (null in
+  older runs), `resolved_config_hash`, `dataset_manifest_hash`,
+  `prompt_template_hash`, `prompt_version`, `parser_version`,
+  `evaluator_version`. It is null without a summary and, because it does not
+  come from a file, it stays filled when `artifacts_status` is `rejected`.
+
+### Trace route
+
+The whole `trace.jsonl` is validated line by line against the version 2
+models in `api/trace_schemas.py` (one `event_type`-discriminated union per
+family; a test compares each payload model with `trace.payload_fields`). Then
+the `sample_id` filter is applied, then `offset` and `limit`; `total` is the
+number of events after the filter. Tool traces are not served because tool
+runs are not API runs.
+
+| Condition | Status | `code` |
+| --- | --- | --- |
+| Unknown run | 404 | none (`record_id` body) |
+| No run directory or no `trace.jsonl` | 404 | `trace_not_found` |
+| Any line without `schema_version`, or with a version other than 2 (legacy) | 409 | `unsupported_trace_schema_version` (with `found_schema_version`) |
+| Malformed JSON, invalid v2 event, or an event from another family | 409 | `trace_unreadable` |
+| Trace over the size limit | 409 | `trace_too_large` |
+| Path containment violation | 409 | `artifact_path_rejected` |
+
+409 means the request is valid and the run exists, but its stored artifact
+conflicts with the served contract, as with the existing "registered run
+configuration is invalid" 409. Error bodies never contain a path.
+
+### CORS
+
+`LLM_BENCHMARK_CORS_ORIGINS` holds comma-separated exact origins (default
+`http://localhost:5173`); `create_app(cors_origins=...)` overrides it. Each
+origin must be `http(s)://host[:port]` without path, query or credentials;
+`*` or any invalid value fails at startup. The middleware allows only `GET`
+and `POST`, only the `Content-Type` request header, and no credentials.
+
 ## Uploaded dataset ingestion and execution
 
 ```mermaid
@@ -1391,7 +1558,7 @@ are `null`.
   database-backed worker process.
 - The bounded design supports one sequential worker and one attempt per run.
   There is no retry, lease, heartbeat, stale-run recovery, cancellation,
-  resume, concurrency control, or pagination.
+  resume, or concurrency control. Only the run list is paginated.
 - There is no endpoint SSRF allowlist or dataset-root allowlist.
 - Uploaded content uses local runtime disk; there is no object storage or
   distributed locking.
@@ -1399,7 +1566,9 @@ are `null`.
   protected by authentication or authorization.
 - There is no explicit Hugging Face network/cache policy at the API boundary.
 - Raw model responses are exposed by the sample-result API.
-- Public run responses do not expose persisted internal error messages.
+- Public run responses do not expose persisted internal error messages,
+  artifact directories, provider URLs or credential variable names.
+- CORS admits only the configured exact origins, with `GET` and `POST`.
 - Actual credentials are never persisted; only environment-variable names may
   be registered.
 - The API is not production-ready.

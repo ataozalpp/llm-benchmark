@@ -347,6 +347,13 @@ the server is running, the local documentation endpoints are:
 - Swagger UI: <http://127.0.0.1:8000/docs>
 - OpenAPI schema: <http://127.0.0.1:8000/openapi.json>
 - ReDoc: <http://127.0.0.1:8000/redoc>
+- Liveness: <http://127.0.0.1:8000/health> (`{"status": "ok"}`, no database
+  access)
+
+Browser access is limited to the exact origins in
+`LLM_BENCHMARK_CORS_ORIGINS` (comma-separated, default
+`http://localhost:5173` for the results UI). `*`, paths and invalid origins
+stop the server at startup; only `GET` and `POST` are allowed cross-origin.
 
 Press `Ctrl+C` to stop the server. A `404` response for `/` or `/favicon.ico`
 is currently expected because those routes are not implemented. The documented
@@ -515,10 +522,19 @@ API request.
 
 ```text
 POST /api/v1/runs
-GET  /api/v1/runs
+GET  /api/v1/runs?limit=&offset=&task_type=&status=&model_id=
 GET  /api/v1/runs/{run_id}
+GET  /api/v1/runs/{run_id}/trace?limit=&offset=&sample_id=
 GET  /api/v1/runs/{run_id}/results
 ```
+
+The list is paginated (`limit` up to 100) and compact; the detail returns a
+typed summary per task type, a safe config view without URLs, paths or
+credential variable names, and environment and identity read from the run's
+artifacts; the trace route serves schema version 2 events and answers 409 for
+legacy traces. See
+[Read API for the results UI](docs/architecture.md#read-api-for-the-results-ui).
+The list and detail routes cover MCQ and RAG runs.
 
 Clients select registered model and dataset IDs. They cannot directly override
 the provider, endpoint URL, credential value, model identifier, physical
@@ -697,8 +713,8 @@ See [RAG](docs/rag.md#api-and-worker-runs).
 
 - No authentication or authorization.
 - One worker processes runs sequentially. There is no retry, lease, heartbeat,
-  stale-run recovery, cancellation, resume, concurrency, rate limiting, or
-  pagination.
+  stale-run recovery, cancellation, resume, concurrency, or rate limiting.
+  Only the run list is paginated.
 - No endpoint SSRF allowlist or local dataset-root allowlist.
 - No explicit Hugging Face cache-only/download policy in the API.
 - Preflight and execution currently load the dataset independently.

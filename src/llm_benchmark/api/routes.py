@@ -23,12 +23,14 @@ from .schemas import (
     ModelPatch,
     ModelResponse,
 )
+from .tool_run_routes import router as tool_run_router
 
 router = APIRouter(prefix="/api/v1")
 
 router.include_router(dataset_upload_router)
 router.include_router(run_router)
 router.include_router(rag_run_router)
+router.include_router(tool_run_router)
 
 
 @router.post(

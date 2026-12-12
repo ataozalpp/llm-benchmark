@@ -283,7 +283,7 @@ def test_run_list_tolerates_unexpected_stored_config_values(read_api) -> None:
         {"limit": 0},
         {"limit": 101},
         {"offset": -1},
-        {"task_type": "tool_use"},
+        {"task_type": "bogus"},
         {"status": "done"},
         {"model_id": 0},
     ],
@@ -306,7 +306,7 @@ def test_run_list_schema_is_strict_in_openapi() -> None:
     for name in ("RunListPage", "RunListItem", "RunModelRef", "RunDatasetRef"):
         assert schemas[name]["additionalProperties"] is False
     item = schemas["RunListItem"]["properties"]
-    assert set(item["task_type"]["enum"]) == {"multiple_choice", "rag"}
+    assert set(item["task_type"]["enum"]) == {"multiple_choice", "rag", "tool_use"}
     assert "summary" not in item
 
 

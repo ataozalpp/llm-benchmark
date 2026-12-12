@@ -30,6 +30,7 @@ from .schemas import (
     RunStatusName,
     RunTaskType,
     SampleResultResponse,
+    results_route,
 )
 from .trace_schemas import (
     McqRunTrace,
@@ -162,10 +163,12 @@ def list_run_results(
     run_id: int,
     registry: RegistryRepositories = Depends(get_registry),
 ) -> list[SampleResultResponse]:
-    if registry.runs.get_by_id(run_id).task_type.value != "multiple_choice":
+    task_type = registry.runs.get_by_id(run_id).task_type.value
+    if task_type != "multiple_choice":
+        family = "a RAG" if task_type == "rag" else "a tool-use"
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Run is a RAG run; use /api/v1/rag-runs/{run_id}/results",
+            detail=f"Run is {family} run; use {results_route(task_type)}",
         )
     return [
         SampleResultResponse.from_record(record)

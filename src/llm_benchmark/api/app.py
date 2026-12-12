@@ -57,6 +57,8 @@ from llm_benchmark.run_preflight import (
 )
 from llm_benchmark.run_resolution import RunConfigResolutionError
 from llm_benchmark.runner import PipelineExecution, execute_benchmark
+from llm_benchmark.tool_use.run_preflight import ToolRunGuardrailPolicy
+from llm_benchmark.tool_use.run_resolution import ToolRunRequestError
 
 from .cors import cors_origins_from_env, install_cors
 
@@ -76,6 +78,7 @@ def create_app(
     dataset_storage_root: Path = Path("runtime/datasets"),
     run_guardrail_policy: RunApiGuardrailPolicy | None = None,
     rag_guardrail_policy: RagRunGuardrailPolicy | None = None,
+    tool_guardrail_policy: ToolRunGuardrailPolicy | None = None,
     embedding_profiles: dict[str, DenseEmbeddingConfig] | None = None,
     embeddings_check: Callable[[], bool] = embeddings_available,
     cors_origins: tuple[str, ...] | None = None,
@@ -95,6 +98,7 @@ def create_app(
     )
     app.state.run_guardrail_policy = run_guardrail_policy or RunApiGuardrailPolicy()
     app.state.rag_guardrail_policy = rag_guardrail_policy or RagRunGuardrailPolicy()
+    app.state.tool_guardrail_policy = tool_guardrail_policy or ToolRunGuardrailPolicy()
     app.state.embedding_profiles = (
         load_embedding_profiles() if embedding_profiles is None else embedding_profiles
     )
@@ -338,6 +342,19 @@ def _install_exception_handlers(app: FastAPI) -> None:
                 "detail": "RAG run settings are invalid",
                 "code": "invalid_rag_run_request",
             },
+        )
+
+    @app.exception_handler(ToolRunRequestError)
+    async def tool_run_request_invalid(
+        _: Request, error: ToolRunRequestError
+    ) -> JSONResponse:
+        detail = (
+            "The MCP runtime is available from the CLI only"
+            if error.code == "mcp_runtime_unsupported"
+            else "Tool run settings are invalid"
+        )
+        return JSONResponse(
+            status_code=422, content={"detail": detail, "code": error.code}
         )
 
     @app.exception_handler(EmbeddingsUnavailableError)

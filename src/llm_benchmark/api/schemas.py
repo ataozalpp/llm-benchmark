@@ -21,6 +21,7 @@ from llm_benchmark.db.records import (
     RagCaseResultRecord,
     RunListRecord,
     SampleResultRecord,
+    ToolCaseResultRecord,
 )
 from llm_benchmark.db.schemas import ModelCapabilities
 from llm_benchmark.rag.prompts import PROMPTS
@@ -183,7 +184,7 @@ class ModelResponse(TimestampedResponse):
 
 class DatasetUploadForm(StrictSchema):
     name: str = Field(min_length=1, max_length=255)
-    file_format: Literal["csv", "jsonl", "rag_json"]
+    file_format: Literal["csv", "jsonl", "rag_json", "tool_json"]
     split: str = Field(
         default="test",
         min_length=1,
@@ -297,9 +298,21 @@ class RunCreate(StrictSchema):
         return self
 
 
-RunTaskType = Literal["multiple_choice", "rag"]
+RunTaskType = Literal["multiple_choice", "rag", "tool_use"]
 RunStatusName = Literal["queued", "running", "completed", "failed", "cancelled"]
 RetrieverName = Literal["keyword", "bm25", "dense", "hybrid"]
+
+_RESULTS_ROUTES: dict[str, str] = {
+    "multiple_choice": "/api/v1/runs/{run_id}/results",
+    "rag": "/api/v1/rag-runs/{run_id}/results",
+    "tool_use": "/api/v1/tool-runs/{run_id}/results",
+}
+
+
+def results_route(task_type: str) -> str:
+    """The results route that serves runs of ``task_type``."""
+    return _RESULTS_ROUTES[task_type]
+
 
 RUN_LIST_MAX_LIMIT = 100
 RUN_LIST_DEFAULT_LIMIT = 50
@@ -335,9 +348,11 @@ class RunListItem(StrictSchema):
     dataset: RunDatasetRef
     prompt_version: str | None
     retriever: RetrieverName | None = Field(
-        description="RAG retriever; null for multiple-choice runs."
+        description="RAG retriever; null for multiple-choice and tool-use runs."
     )
-    k: int | None = Field(description="RAG retrieval depth; null for multiple-choice runs.")
+    k: int | None = Field(
+        description="RAG retrieval depth; null for multiple-choice and tool-use runs."
+    )
     case_count: int = Field(
         description=(
             "Selected case count while queued or running; persisted result count "
@@ -405,6 +420,9 @@ def _run_display_fields(
             else None,
             "k": k if type(k) is int else None,
         }
+    if task_type == "tool_use":
+        # Tool runs have no versioned prompt, retriever or retrieval depth.
+        return {"prompt_version": None, "retriever": None, "k": None}
     evaluation = config.get("evaluation")
     return {
         "prompt_version": text(evaluation.get("prompt_version"))
@@ -499,6 +517,79 @@ class RagCaseResultResponse(StrictSchema):
 
     @classmethod
     def from_record(cls, record: RagCaseResultRecord) -> "RagCaseResultResponse":
+        return cls.model_validate(record.model_dump(mode="python"))
+
+
+class ToolRunCreate(StrictSchema):
+    experiment_name: str = Field(min_length=1, max_length=255)
+    model_id: int = Field(gt=0)
+    dataset_id: int = Field(gt=0)
+    max_wall_time_seconds: float = Field(
+        default=60,
+        gt=0,
+        le=3600,
+        allow_inf_nan=False,
+        description="Per-case wall-time budget; the server policy may set a lower cap.",
+    )
+    runtime: Literal["local", "mcp_stdio"] = Field(
+        default="local",
+        description=(
+            "Only local is accepted over the API; mcp_stdio is rejected with "
+            "code mcp_runtime_unsupported (the MCP runtime is CLI-only)."
+        ),
+    )
+
+
+class ToolProviderOutcomeResponse(StrictSchema):
+    status: str
+    error_code: str | None
+    normalization_error_code: str | None
+    loop_latency_ms: float | None
+
+
+class ToolOutcomeResponse(StrictSchema):
+    call_id: str
+    tool_name: str
+    status: str
+    error_code: str | None
+    loop_latency_ms: float | None
+
+
+class ToolProviderTelemetryResponse(StrictSchema):
+    latency_ms: float
+    input_tokens: int | None
+    output_tokens: int | None
+    reasoning_tokens: int | None
+    total_tokens: int | None
+    ttft_ms: float | None
+    throughput_tokens_per_second: float | None
+
+
+class ToolCaseResultResponse(StrictSchema):
+    id: int
+    run_id: int
+    case_id: str
+    tool_necessity: str
+    stop_reason: str
+    completed: bool
+    tool_sequence_match: bool
+    arguments_match: bool | None
+    final_answer_match: bool | None
+    matched_trajectory_index: int | None
+    accepted_trajectory_count: int
+    trajectory_error: str | None
+    requested_tool_call_count: int
+    executed_tool_call_count: int
+    successful_tool_call_count: int
+    provider_turn_count: int
+    provider_outcomes: list[ToolProviderOutcomeResponse]
+    tool_outcomes: list[ToolOutcomeResponse]
+    provider_telemetry: list[ToolProviderTelemetryResponse | None] = Field(
+        description="One entry per provider turn; null where nothing was measured."
+    )
+
+    @classmethod
+    def from_record(cls, record: ToolCaseResultRecord) -> "ToolCaseResultResponse":
         return cls.model_validate(record.model_dump(mode="python"))
 
 

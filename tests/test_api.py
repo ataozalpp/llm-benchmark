@@ -304,9 +304,11 @@ def test_internal_errors_are_sanitized() -> None:
     assert "secret" not in serialized
 
 
-def test_routes_do_not_import_sqlalchemy_or_orm_models() -> None:
-    route_source = (
-        Path("src/llm_benchmark/api/routes.py").read_text(encoding="utf-8").lower()
-    )
-    assert "sqlalchemy" not in route_source
-    assert "db.models" not in route_source
+def test_api_package_does_not_import_sqlalchemy_or_orm_models() -> None:
+    sources = sorted(Path("src/llm_benchmark/api").glob("*.py"))
+    assert Path("src/llm_benchmark/api/routes.py") in sources
+    assert Path("src/llm_benchmark/api/tool_run_routes.py") in sources
+    for path in sources:
+        source = path.read_text(encoding="utf-8").lower()
+        assert "sqlalchemy" not in source, path.name
+        assert "db.models" not in source, path.name

@@ -18,6 +18,8 @@ from .rag.application import RagApplicationService
 from .rag.run_config import LoadedRagRunConfig
 from .rag.run_service import RagPipelineExecution, execute_rag_benchmark
 from .runner import PipelineExecution, execute_benchmark
+from .tool_use.application import ToolApplicationService, ToolExecutor
+from .tool_use.run_service import execute_tool_benchmark
 
 
 class QueuedRunClaimer(Protocol):
@@ -78,6 +80,7 @@ def create_worker(
     rag_executor: Callable[[LoadedRagRunConfig], RagPipelineExecution] = (
         execute_rag_benchmark
     ),
+    tool_executor: ToolExecutor = execute_tool_benchmark,
 ) -> BenchmarkWorker:
     """Construct the default worker lazily when the entry point is invoked."""
 
@@ -105,8 +108,18 @@ def create_worker(
         storage=storage,
         executor=rag_executor,
     )
+    tool_service = ToolApplicationService(
+        endpoints=registry.endpoints,
+        models=registry.models,
+        datasets=registry.datasets,
+        runs=registry.runs,
+        tool_cases=registry.tool_cases,
+        storage=storage,
+        executor=tool_executor,
+    )
     dispatcher = TaskTypeDispatcher(
-        {"multiple_choice": service, "rag": rag_service}, runs=registry.runs
+        {"multiple_choice": service, "rag": rag_service, "tool_use": tool_service},
+        runs=registry.runs,
     )
     return BenchmarkWorker(runs=registry.runs, service=dispatcher)
 

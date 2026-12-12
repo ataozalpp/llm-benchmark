@@ -22,7 +22,12 @@ from .app_dependencies import (
     get_rag_service,
     get_registry,
 )
-from .schemas import RagCaseResultResponse, RagRunCreate, RunListItem
+from .schemas import (
+    RagCaseResultResponse,
+    RagRunCreate,
+    RunListItem,
+    results_route,
+)
 
 router = APIRouter(prefix="/rag-runs", tags=["rag-runs"])
 
@@ -58,11 +63,11 @@ def create_rag_run(
 def list_rag_run_results(
     run_id: int, registry: RegistryRepositories = Depends(get_registry)
 ) -> list[RagCaseResultResponse]:
-    run = registry.runs.get_by_id(run_id)
-    if run.task_type.value != "rag":
+    task_type = registry.runs.get_by_id(run_id).task_type.value
+    if task_type != "rag":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Run is not a RAG run; use /api/v1/runs/{run_id}/results",
+            detail=f"Run is not a RAG run; use {results_route(task_type)}",
         )
     return [
         RagCaseResultResponse.from_record(record)

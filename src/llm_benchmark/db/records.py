@@ -169,3 +169,32 @@ class RagCaseResultRecord(RagCaseResultCreate):
 
     id: int
     run_id: int
+
+
+class ToolCaseResultCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    case_id: str
+    tool_necessity: str
+    stop_reason: str
+    completed: bool
+    tool_sequence_match: bool
+    arguments_match: bool | None
+    final_answer_match: bool | None
+    matched_trajectory_index: int | None
+    accepted_trajectory_count: int
+    trajectory_error: str | None
+    requested_tool_call_count: int
+    executed_tool_call_count: int
+    successful_tool_call_count: int
+    provider_turn_count: int
+    provider_outcomes: list[dict[str, Any]]
+    tool_outcomes: list[dict[str, Any]]
+    provider_telemetry: list[dict[str, Any] | None]
+
+
+class ToolCaseResultRecord(ToolCaseResultCreate):
+    model_config = ConfigDict(from_attributes=True, frozen=True)
+
+    id: int
+    run_id: int

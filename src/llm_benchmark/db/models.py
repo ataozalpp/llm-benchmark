@@ -42,6 +42,7 @@ class ReasoningPolicy(str, Enum):
 class TaskType(str, Enum):
     MULTIPLE_CHOICE = "multiple_choice"
     RAG = "rag"
+    TOOL_USE = "tool_use"
 
 
 class RunStatus(str, Enum):
@@ -222,6 +223,9 @@ class BenchmarkRun(Base):
     rag_case_results: Mapped[list[RagCaseResult]] = relationship(
         back_populates="run", cascade="all, delete-orphan", passive_deletes=True
     )
+    tool_case_results: Mapped[list[ToolCaseResult]] = relationship(
+        back_populates="run", cascade="all, delete-orphan", passive_deletes=True
+    )
 
 
 class SampleResult(Base):
@@ -287,3 +291,44 @@ class RagCaseResult(Base):
     generation_latency_ms: Mapped[float | None] = mapped_column(Float)
 
     run: Mapped[BenchmarkRun] = relationship(back_populates="rag_case_results")
+
+
+class ToolCaseResult(Base):
+    """One tool-use case, as written to the run's results.jsonl (row schema 3)."""
+
+    __tablename__ = "tool_case_results"
+    __table_args__ = (
+        UniqueConstraint("run_id", "case_id", name="uq_tool_case_results_run_case"),
+        Index("ix_tool_case_results_run_stop_reason", "run_id", "stop_reason"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("benchmark_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    case_id: Mapped[str] = mapped_column(String(512), nullable=False)
+    tool_necessity: Mapped[str] = mapped_column(String(32), nullable=False)
+    stop_reason: Mapped[str] = mapped_column(String(64), nullable=False)
+    completed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    tool_sequence_match: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    # Null when the call sequence did not match an accepted trajectory.
+    arguments_match: Mapped[bool | None] = mapped_column(Boolean)
+    # Null when the loop did not end with a final response.
+    final_answer_match: Mapped[bool | None] = mapped_column(Boolean)
+    matched_trajectory_index: Mapped[int | None] = mapped_column(Integer)
+    accepted_trajectory_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    trajectory_error: Mapped[str | None] = mapped_column(String(64))
+    requested_tool_call_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    executed_tool_call_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    successful_tool_call_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    provider_turn_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    provider_outcomes: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON, nullable=False
+    )
+    tool_outcomes: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
+    # Per provider turn; an unmeasured turn is null. No derived totals.
+    provider_telemetry: Mapped[list[dict[str, Any] | None]] = mapped_column(
+        JSON, nullable=False
+    )
+
+    run: Mapped[BenchmarkRun] = relationship(back_populates="tool_case_results")

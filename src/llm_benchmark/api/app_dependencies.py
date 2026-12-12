@@ -18,6 +18,9 @@ from llm_benchmark.rag.run_resolution import RegisteredRagRunConfigResolver
 from llm_benchmark.run_artifacts import RunArtifactReader
 from llm_benchmark.run_preflight import RunPreflightService
 from llm_benchmark.run_resolution import RegisteredRunConfigResolver
+from llm_benchmark.tool_use.application import ToolApplicationService
+from llm_benchmark.tool_use.run_preflight import ToolRunPreflightService
+from llm_benchmark.tool_use.run_resolution import RegisteredToolRunConfigResolver
 
 
 def get_registry(request: Request) -> RegistryRepositories:
@@ -103,5 +106,34 @@ def get_rag_service(request: Request) -> RagApplicationService:
         datasets=registry.datasets,
         runs=registry.runs,
         rag_cases=registry.rag_cases,
+        storage=LocalDatasetStorage(request.app.state.dataset_storage_root),
+    )
+
+
+def get_tool_run_resolver(request: Request) -> RegisteredToolRunConfigResolver:
+    registry = get_registry(request)
+    return RegisteredToolRunConfigResolver(
+        endpoints=registry.endpoints,
+        models=registry.models,
+        datasets=registry.datasets,
+        output_root=request.app.state.run_output_root,
+    )
+
+
+def get_tool_preflight_service(request: Request) -> ToolRunPreflightService:
+    return ToolRunPreflightService(
+        policy=request.app.state.tool_guardrail_policy,
+        storage=LocalDatasetStorage(request.app.state.dataset_storage_root),
+    )
+
+
+def get_tool_service(request: Request) -> ToolApplicationService:
+    registry = get_registry(request)
+    return ToolApplicationService(
+        endpoints=registry.endpoints,
+        models=registry.models,
+        datasets=registry.datasets,
+        runs=registry.runs,
+        tool_cases=registry.tool_cases,
         storage=LocalDatasetStorage(request.app.state.dataset_storage_root),
     )

@@ -258,9 +258,7 @@ def test_invalid_runtime_config_is_rejected(values):
 def test_local_config_snapshot_preserves_legacy_fields():
     config = ToolRunConfig()
 
-    snapshot = config.model_dump(
-        mode="json", exclude={"output_dir", "runtime", "mcp_profile"}
-    )
+    snapshot = config.identity_snapshot()
 
     assert set(snapshot) == {
         "schema_version",
@@ -518,3 +516,253 @@ def test_real_environment_snapshot_has_origin_keys(tmp_path):
     directory, _ = run_tool_benchmark(ToolRunConfig(output_dir=tmp_path))
     environment = read_json(directory / "environment.json")
     assert {"git_commit", "git_dirty", "git_commit_source"} <= environment.keys()
+
+
+# --- Suite files and the execution hook (API/worker entry point) ------------
+
+FIXTURE = Path(__file__).resolve().parents[1] / "data/fixtures/tool/example_tools_v2.json"
+
+
+def comparable(rows):
+    """Result rows without loop-measured latencies."""
+    stripped = []
+    for row in rows:
+        row = json.loads(json.dumps(row))
+        for key in ("provider_outcomes", "tool_outcomes"):
+            for item in row[key]:
+                item.pop("loop_latency_ms")
+        stripped.append(row)
+    return stripped
+
+
+def test_suite_path_replaces_default_suite():
+    config = ToolRunConfig(suite_path="suite.json")
+
+    assert config.suite is None
+    assert config.suite_path == "suite.json"
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"suite": "example-tools-v1", "suite_path": "suite.json"},
+        {"suite": None},
+        {"suite_path": " "},
+        {"suite_path": "a\x00b"},
+        {"suite_path": 1},
+        {"suite_path": "suite.json", "runtime": "mcp_stdio", "mcp_profile": "calculator"},
+    ],
+)
+def test_invalid_suite_source_is_rejected(values):
+    with pytest.raises(ValueError):
+        ToolRunConfig(**values)
+
+
+def test_suite_path_is_not_part_of_config_identity():
+    one = ToolRunConfig(suite_path="a/suite.json")
+    two = ToolRunConfig(suite_path="C:/elsewhere/suite.json")
+
+    assert one.identity_snapshot() == two.identity_snapshot()
+    assert "suite_path" not in one.identity_snapshot()
+    assert one.identity_snapshot()["suite"] is None
+
+
+def test_builtin_v2_config_snapshot_is_unchanged():
+    assert ToolRunConfig(suite="example-tools-v2").identity_snapshot() == {
+        "schema_version": 1,
+        "suite": "example-tools-v2",
+        "provider": "synthetic",
+        "model": None,
+        "max_wall_time_seconds": 60.0,
+    }
+
+
+def test_suite_file_run_matches_builtin_suite(tmp_path):
+    builtin_dir, builtin_summary = run_tool_benchmark(
+        ToolRunConfig(suite="example-tools-v2", output_dir=tmp_path / "builtin")
+    )
+    file_dir, file_summary = run_tool_benchmark(
+        ToolRunConfig(suite_path=str(FIXTURE), output_dir=tmp_path / "file")
+    )
+    builtin, from_file = (
+        read_json(builtin_dir / "manifest.json"),
+        read_json(file_dir / "manifest.json"),
+    )
+
+    for key in (
+        "suite",
+        "suite_hash",
+        "tool_catalog_hash",
+        "evaluator_version",
+        "runtime_version",
+        "artifact_schema_version",
+        "scenario_ids",
+        "loop_policies",
+    ):
+        assert from_file[key] == builtin[key], key
+    assert from_file["suite"] == "example-tools-v2"
+    assert from_file["status"] == "completed"
+    assert comparable(read_lines(file_dir / "results.jsonl")) == comparable(
+        read_lines(builtin_dir / "results.jsonl")
+    )
+    for key in ("case_count", "completion", "trajectory_match", "final_answer_match"):
+        assert file_summary[key] == builtin_summary[key]
+
+
+def test_execute_reports_run_directory_then_each_recorded_row(tmp_path):
+    from llm_benchmark.tool_use.run_service import execute_tool_benchmark
+
+    events = []
+
+    def recorded(row):
+        # The row is already on disk when the callback runs.
+        directory = events[0][1]
+        persisted = read_lines(directory / "results.jsonl")
+        events.append(("case", row["case_id"], len(persisted)))
+        assert json.loads(json.dumps(row)) == persisted[-1]
+
+    execution = execute_tool_benchmark(
+        ToolRunConfig(suite_path=str(FIXTURE), output_dir=tmp_path),
+        on_run_started=lambda directory: events.append(("started", directory)),
+        on_case_recorded=recorded,
+    )
+
+    assert events[0] == ("started", execution.run_dir)
+    assert events[1:] == [
+        ("case", case_id, index)
+        for index, case_id in enumerate(
+            read_json(execution.run_dir / "manifest.json")["scenario_ids"], start=1
+        )
+    ]
+    assert execution.manifest == read_json(execution.run_dir / "manifest.json")
+    assert execution.manifest["status"] == "completed"
+    assert execution.summary == read_json(execution.run_dir / "summary.json")
+
+
+def test_execute_uses_supplied_suite(tmp_path):
+    from llm_benchmark.tool_use.run_service import execute_tool_benchmark
+    from llm_benchmark.tool_use.suite_file import load_tool_suite_file
+
+    # The worker passes the suite it loaded; suite_path is then an opaque key.
+    execution = execute_tool_benchmark(
+        ToolRunConfig(suite_path="upload://sha256/" + "0" * 64 + ".json", output_dir=tmp_path),
+        suite=load_tool_suite_file(FIXTURE),
+    )
+
+    assert execution.manifest["suite"] == "example-tools-v2"
+    assert execution.summary["case_count"] == 5
+
+
+def test_execute_rejects_mcp_runtime(tmp_path):
+    from llm_benchmark.tool_use.run_service import execute_tool_benchmark
+
+    config = ToolRunConfig(
+        runtime="mcp_stdio", mcp_profile="calculator", output_dir=tmp_path / "runs"
+    )
+    with pytest.raises(ValueError, match="local runtime"):
+        execute_tool_benchmark(config)
+    assert not (tmp_path / "runs").exists()
+
+
+def test_recorded_callback_failure_fails_run_after_row_is_written(tmp_path):
+    from llm_benchmark.tool_use.run_service import execute_tool_benchmark
+
+    def fail(row):
+        raise RuntimeError("database down C:\\private")
+
+    with pytest.raises(RuntimeError, match="Tool run failed"):
+        execute_tool_benchmark(ToolRunConfig(output_dir=tmp_path), on_case_recorded=fail)
+
+    directory = next(tmp_path.iterdir())
+    manifest = read_json(directory / "manifest.json")
+    assert manifest["status"] == "failed"
+    assert manifest["completed_case_count"] == 0
+    assert len(read_lines(directory / "results.jsonl")) == 1
+    assert not (directory / "summary.json").exists()
+    assert "private" not in (directory / "manifest.json").read_text(encoding="utf-8")
+
+
+def test_suite_file_gold_never_reaches_provider_requests(tmp_path, monkeypatch):
+    from llm_benchmark.config import ModelConfig
+    from llm_benchmark.tool_use.requests import build_openai_tool_conversation_payload
+
+    document = {
+        "schema_version": 1,
+        "suite_id": "gold-check",
+        "cases": [
+            {
+                "case_id": "gold-case",
+                "user_text": "Multiply two numbers with the calculator.",
+                "available_tools": ["calculator"],
+                "policy": {"max_provider_turns": 2, "max_tool_calls": 1},
+                "tool_necessity": "required",
+                "accepted_trajectories": [
+                    [
+                        {
+                            "name": "calculator",
+                            "arguments": {
+                                "operation": "subtract",
+                                "left": 987123,
+                                "right": 456789,
+                            },
+                        }
+                    ]
+                ],
+                "expected_final_text": "GOLD-SENTINEL-TEXT",
+            }
+        ],
+    }
+    path = tmp_path / "suite.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    model = ModelConfig(provider="openai_compatible", model_id="m", base_url="http://x")
+    payloads = []
+    original = DemoToolProvider.generate_tool_conversation
+
+    def capture(self, request):
+        payloads.append(
+            json.dumps(build_openai_tool_conversation_payload(model, request))
+        )
+        return original(self, request)
+
+    monkeypatch.setattr(DemoToolProvider, "generate_tool_conversation", capture)
+    run_tool_benchmark(ToolRunConfig(suite_path=str(path), output_dir=tmp_path / "out"))
+
+    assert payloads
+    for payload in payloads:
+        for secret in ("GOLD-SENTINEL-TEXT", "987123", "456789"):
+            assert secret not in payload
+
+
+def test_cli_resolves_suite_path_relative_to_config(tmp_path, capsys):
+    suite_dir = tmp_path / "suites"
+    suite_dir.mkdir()
+    (suite_dir / "suite.json").write_bytes(FIXTURE.read_bytes())
+    config_dir = tmp_path / "configs"
+    config_dir.mkdir()
+    config_path = config_dir / "run.yaml"
+    config_path.write_text(
+        json.dumps(
+            {"suite_path": "../suites/suite.json", "output_dir": str(tmp_path / "out")}
+        ),
+        encoding="utf-8",
+    )
+
+    config = load_tool_run_config(config_path)
+    assert Path(config.suite_path) == (suite_dir / "suite.json").resolve()
+
+    main(["tool-run", "--config", str(config_path)])
+    output = json.loads(capsys.readouterr().out)
+    assert output["overall"]["case_count"] == 5
+
+
+def test_cli_rejects_invalid_suite_file(tmp_path):
+    (tmp_path / "suite.json").write_text("{}", encoding="utf-8")
+    config_path = tmp_path / "run.yaml"
+    config_path.write_text(
+        json.dumps({"suite_path": "suite.json", "output_dir": str(tmp_path / "out")}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="Invalid tool suite file"):
+        run_tool_benchmark(load_tool_run_config(config_path))
+    assert not (tmp_path / "out").exists()

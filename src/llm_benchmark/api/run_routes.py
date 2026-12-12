@@ -30,6 +30,7 @@ from .schemas import (
     RunStatusName,
     RunTaskType,
     SampleResultResponse,
+    results_route,
 )
 from .trace_schemas import (
     McqRunTrace,
@@ -37,6 +38,8 @@ from .trace_schemas import (
     RagRunTrace,
     RagTraceEvent,
     RunTrace,
+    ToolRunTrace,
+    ToolTraceEvent,
     TraceConflictBody,
 )
 
@@ -44,6 +47,12 @@ TRACE_MAX_LIMIT = 1000
 TRACE_DEFAULT_LIMIT = 500
 _MCQ_EVENTS = TypeAdapter(list[McqTraceEvent])
 _RAG_EVENTS = TypeAdapter(list[RagTraceEvent])
+_TOOL_EVENTS = TypeAdapter(list[ToolTraceEvent])
+_TRACES: dict[str, tuple[TypeAdapter, type]] = {
+    "multiple_choice": (_MCQ_EVENTS, McqRunTrace),
+    "rag": (_RAG_EVENTS, RagRunTrace),
+    "tool_use": (_TOOL_EVENTS, ToolRunTrace),
+}
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -138,23 +147,22 @@ def get_run_trace(
     events left after the ``sample_id`` filter; paging applies after it."""
     record = registry.runs.get_detail(run_id)
     records = reader.read_trace_records(record.artifact_directory)
-    rag = record.task_type.value == "rag"
+    task_type = record.task_type.value
+    adapter, trace_cls = _TRACES[task_type]
     try:
-        events = (_RAG_EVENTS if rag else _MCQ_EVENTS).validate_python(records)
+        events = adapter.validate_python(records)
     except ValidationError:
         raise TraceUnreadableError("trace does not match its family") from None
     if sample_id is not None:
         events = [event for event in events if event.sample_id == sample_id]
-    page = {
-        "schema_version": 2,
-        "total": len(events),
-        "limit": limit,
-        "offset": offset,
-        "events": events[offset : offset + limit],
-    }
-    if rag:
-        return RagRunTrace(task_type="rag", **page)
-    return McqRunTrace(task_type="multiple_choice", **page)
+    return trace_cls(
+        task_type=task_type,
+        schema_version=2,
+        total=len(events),
+        limit=limit,
+        offset=offset,
+        events=events[offset : offset + limit],
+    )
 
 
 @router.get("/{run_id}/results", response_model=list[SampleResultResponse])
@@ -162,10 +170,12 @@ def list_run_results(
     run_id: int,
     registry: RegistryRepositories = Depends(get_registry),
 ) -> list[SampleResultResponse]:
-    if registry.runs.get_by_id(run_id).task_type.value != "multiple_choice":
+    task_type = registry.runs.get_by_id(run_id).task_type.value
+    if task_type != "multiple_choice":
+        family = "a RAG" if task_type == "rag" else "a tool-use"
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Run is a RAG run; use /api/v1/rag-runs/{run_id}/results",
+            detail=f"Run is {family} run; use {results_route(task_type)}",
         )
     return [
         SampleResultResponse.from_record(record)

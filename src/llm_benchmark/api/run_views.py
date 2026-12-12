@@ -36,6 +36,7 @@ from llm_benchmark.run_artifacts import (
     ArtifactUnreadableError,
     RunArtifactReader,
 )
+from llm_benchmark.tool_use.run_config import ToolRunConfig
 
 from .schemas import RunListItem, _utc
 
@@ -54,6 +55,12 @@ MCQ_REDACTED_FIELDS = (
     "models[].credential_env_var",
 )
 RAG_REDACTED_FIELDS = (
+    "suite_path",
+    "output_dir",
+    "model.base_url",
+    "model.credential_env_var",
+)
+TOOL_REDACTED_FIELDS = (
     "suite_path",
     "output_dir",
     "model.base_url",
@@ -195,6 +202,75 @@ class RagRunSummary(RagMetrics):
         if version == 3 and not all(block._has_v3_fields() for block in blocks):
             raise ValueError("version 3 fields are required in every block")
         return self
+
+
+# --- Tool-use summary ---------------------------------------------------------
+
+
+class ToolStopReasonCount(ReadModel):
+    reason: str
+    count: int = Field(ge=0)
+
+
+class ToolTrajectoryErrorCount(ReadModel):
+    count: int = Field(ge=0)
+    denominator: int = Field(ge=0, description="All cases of the run.")
+    rate: float | None
+
+
+class ToolTokenTotal(ReadModel):
+    observed_sum: int | None = Field(
+        description="Null when no provider turn reported this count."
+    )
+    measured_turn_count: int = Field(ge=0)
+    total_turn_count: int = Field(ge=0)
+
+
+class ToolTokenUsage(ReadModel):
+    input_tokens: ToolTokenTotal
+    output_tokens: ToolTokenTotal
+    total_tokens: ToolTokenTotal
+
+
+class ToolRunSummary(ReadModel):
+    """Stored tool-use summary (artifact schema 3). Each rate keeps its own
+    denominator; there is no combined score."""
+
+    case_count: int = Field(ge=0)
+    completion: Rate
+    tool_sequence_match: Rate
+    argument_match: Rate = Field(
+        description="Among cases whose tool sequence matched."
+    )
+    final_answer_match: Rate = Field(description="Among completed cases.")
+    trajectory_match: Rate
+    tool_use_when_required: Rate = Field(description="Among required-tool cases.")
+    tool_abstention_when_not_needed: Rate = Field(
+        description="Among cases that need no tool."
+    )
+    argument_unavailable_count: int = Field(ge=0)
+    final_unavailable_count: int = Field(ge=0)
+    requested_call_count: int = Field(ge=0)
+    executed_call_count: int = Field(ge=0)
+    successful_call_count: int = Field(ge=0)
+    stop_reason_counts: list[ToolStopReasonCount]
+    trajectory_error_counts: dict[str, ToolTrajectoryErrorCount]
+    all_case_final_answer_accuracy: Rate = Field(
+        description="Final-answer matches over all cases."
+    )
+    token_usage: ToolTokenUsage
+    synthetic: bool = Field(
+        description="True for the scripted demo provider: pipeline validation only."
+    )
+    wall_time_ms: float
+    artifact_run_id: str = Field(description="Run id of the artifact directory.")
+
+    @classmethod
+    def _prepare_stored(cls, data: dict[str, Any]) -> dict[str, Any]:
+        data = dict(data)
+        if "run_id" in data:
+            data["artifact_run_id"] = data.pop("run_id")
+        return data
 
 
 # --- MCQ summary -----------------------------------------------------------
@@ -531,6 +607,34 @@ class RagSafeConfig(ReadModel):
         return cls.model_validate(values, context=STORED_CONTEXT)
 
 
+class ToolSafeConfig(ReadModel):
+    schema_version: int
+    suite: str | None = Field(description="Built-in suite name; null for an uploaded suite.")
+    provider: Literal["synthetic", "openai_compatible"]
+    model: SafeModelConfig | None
+    max_wall_time_seconds: float = Field(description="Per-case wall-time budget.")
+    runtime: Literal["local", "mcp_stdio"]
+    redacted_fields: list[str] = Field(
+        description="Stored config fields left out of this view."
+    )
+
+    @classmethod
+    def from_stored(cls, data: dict[str, Any]) -> "ToolSafeConfig":
+        config = ToolRunConfig.model_validate(data)
+        values = config.model_dump(mode="json")
+        if config.model is not None:
+            model = config.model
+            values["model"] = {
+                **model.model_dump(mode="json"),
+                "top_p": model.top_p,
+                "top_k": model.top_k,
+                "min_p": model.min_p,
+                "repeat_penalty": model.repeat_penalty,
+            }
+        values["redacted_fields"] = list(TOOL_REDACTED_FIELDS)
+        return cls.model_validate(values, context=STORED_CONTEXT)
+
+
 # --- Environment and identity ----------------------------------------------
 
 
@@ -587,6 +691,37 @@ class RagRunIdentity(NullableReadModel):
     evaluator_version: str | None
     artifact_schema_version: int | None
     suite_id: str | None
+    manifest_status: Literal["running", "completed", "failed"] | None
+    trace_status: Literal["complete", "incomplete"] | None
+    artifact_run_id: str | None
+
+    @classmethod
+    def _prepare_stored(cls, data: dict[str, Any]) -> dict[str, Any]:
+        renamed = {
+            **data,
+            "manifest_status": data.get("status"),
+            "artifact_run_id": data.get("run_id"),
+        }
+        return super()._prepare_stored(renamed)
+
+
+class ToolRunIdentity(NullableReadModel):
+    """Identity and status of a tool-use run, from its manifest.json."""
+
+    run_fingerprint: str | None
+    suite_hash: str | None
+    tool_catalog_hash: str | None
+    config_hash: str | None = Field(
+        description="Hash of the run's identity config fields (manifest), not "
+        "the stored request config hash."
+    )
+    evaluator_version: str | None
+    runtime_version: str | None
+    artifact_schema_version: int | None
+    runtime_metadata_hash: str | None = Field(description="MCP runs only; else null.")
+    suite: str | None = Field(description="Built-in suite name or the suite file's suite_id.")
+    runtime_type: str | None
+    synthetic: bool | None
     manifest_status: Literal["running", "completed", "failed"] | None
     trace_status: Literal["complete", "incomplete"] | None
     artifact_run_id: str | None
@@ -701,22 +836,50 @@ class RagRunDetail(_RunDetailBase):
     )
 
 
-RunDetail = Annotated[McqRunDetail | RagRunDetail, Field(discriminator="task_type")]
+class ToolRunDetail(_RunDetailBase):
+    task_type: Literal["tool_use"]
+    summary: ToolRunSummary | None = Field(
+        description="Null until the run completes; a failed run keeps its case "
+        "rows (see /tool-runs/{run_id}/results) but has no summary."
+    )
+    config: ToolSafeConfig | None = Field(
+        description="Null when the stored config no longer validates."
+    )
+    identity: ToolRunIdentity | None = Field(
+        description="From manifest.json; null when it is missing or unreadable."
+    )
 
 
-def build_run_detail(
-    record: RunDetailRecord, reader: RunArtifactReader
-) -> McqRunDetail | RagRunDetail:
+RunDetail = Annotated[
+    McqRunDetail | RagRunDetail | ToolRunDetail, Field(discriminator="task_type")
+]
+
+type _AnyDetail = McqRunDetail | RagRunDetail | ToolRunDetail
+
+
+def build_run_detail(record: RunDetailRecord, reader: RunArtifactReader) -> _AnyDetail:
     base = RunListItem.from_record(record).model_dump()
     base.update(config_hash=record.config_hash, seed=record.seed)
-    rag = record.task_type.value == "rag"
-    artifacts = _read_artifacts(record, reader, with_manifest=rag)
+    task_type = record.task_type.value
+    # MCQ identity lives in the stored summary; RAG and tool runs read it from
+    # their manifest.json.
+    artifacts = _read_artifacts(
+        record, reader, with_manifest=task_type in {"rag", "tool_use"}
+    )
     identity: Any
-    if rag:
+    summary_reader: Any
+    config_reader: Any
+    detail_cls: type[_RunDetailBase]
+    if task_type == "rag":
         identity = _validate_or_none(RagRunIdentity, artifacts.manifest, record.id)
-        summary_reader = _read_rag_summary
+        summary_reader = _stored_reader(RagRunSummary)
         config_reader = RagSafeConfig.from_stored
-        detail_cls: type[McqRunDetail] | type[RagRunDetail] = RagRunDetail
+        detail_cls = RagRunDetail
+    elif task_type == "tool_use":
+        identity = _validate_or_none(ToolRunIdentity, artifacts.manifest, record.id)
+        summary_reader = _stored_reader(ToolRunSummary)
+        config_reader = ToolSafeConfig.from_stored
+        detail_cls = ToolRunDetail
     else:
         identity = _mcq_identity(record, base["prompt_version"])
         summary_reader = McqRunSummary.from_stored
@@ -756,6 +919,13 @@ def build_run_detail(
     )
 
 
+def _stored_reader(model: type[ReadModel]) -> Any:
+    def read(data: dict[str, Any]) -> Any:
+        return model.model_validate(data, context=STORED_CONTEXT)
+
+    return read
+
+
 def _mcq_identity(
     record: RunDetailRecord, prompt_version: str | None
 ) -> McqRunIdentity | None:
@@ -769,6 +939,3 @@ def _mcq_identity(
         record.id,
     )
 
-
-def _read_rag_summary(data: dict[str, Any]) -> RagRunSummary:
-    return RagRunSummary.model_validate(data, context=STORED_CONTEXT)

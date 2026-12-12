@@ -29,6 +29,7 @@ from .models import (
     RunStatus,
     SampleResult,
     TaskType,
+    ToolCaseResult,
 )
 from .records import (
     BenchmarkRunRecord,
@@ -42,6 +43,8 @@ from .records import (
     RunListRecord,
     SampleResultCreate,
     SampleResultRecord,
+    ToolCaseResultCreate,
+    ToolCaseResultRecord,
 )
 from .schemas import ModelCapabilities
 
@@ -599,6 +602,35 @@ class RagCaseResultRepository(_Repository):
                 .order_by(RagCaseResult.id)
             ).all()
             return [RagCaseResultRecord.model_validate(row) for row in rows]
+
+
+class ToolCaseResultRepository(_Repository):
+    def add(self, run_id: int, case: ToolCaseResultCreate) -> ToolCaseResultRecord:
+        """Persist one case in its own short transaction (called per case)."""
+        with self._session_factory() as session:
+            try:
+                with session.begin():
+                    run = self._require(session, BenchmarkRun, run_id, "benchmark run")
+                    if TaskType(run.task_type) is not TaskType.TOOL_USE:
+                        raise ValueError("Tool case results require a tool-use run.")
+                    row = ToolCaseResult(run_id=run_id, **case.model_dump())
+                    session.add(row)
+                    session.flush()
+                    result = ToolCaseResultRecord.model_validate(row)
+            except IntegrityError as error:
+                _raise_integrity_error(error, "tool case result", f"run={run_id}")
+        return result
+
+    def list_by_run_id(self, run_id: int) -> list[ToolCaseResultRecord]:
+        """Cases in insertion order, which is the suite execution order."""
+        with self._session_factory() as session:
+            self._require(session, BenchmarkRun, run_id, "benchmark run")
+            rows = session.scalars(
+                select(ToolCaseResult)
+                .where(ToolCaseResult.run_id == run_id)
+                .order_by(ToolCaseResult.id)
+            ).all()
+            return [ToolCaseResultRecord.model_validate(row) for row in rows]
 
 
 def _validated_capabilities(

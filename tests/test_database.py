@@ -31,8 +31,9 @@ EXPECTED_TABLES = {
     "benchmark_runs",
     "sample_results",
     "rag_case_results",
+    "tool_case_results",
 }
-HEAD_REVISION = "20261209_0003"
+HEAD_REVISION = "20261212_0004"
 
 
 def sqlite_url(path: Path) -> str:
@@ -501,3 +502,200 @@ def test_scenario_type_migration_upgrade_downgrade_reupgrade(tmp_path: Path) -> 
             ).all() == [(None,)]
     finally:
         engine.dispose()
+
+
+def _insert_tool_run(connection, case_id: str = "c1") -> None:
+    connection.execute(
+        text(
+            "INSERT INTO benchmark_runs (experiment_name, task_type, model_id, "
+            "dataset_id, resolved_config_json, config_hash, seed, "
+            "sample_count, artifact_directory) "
+            "VALUES ('tool', 'tool_use', 1, 1, '{}', 'h', NULL, 1, 'o')"
+        )
+    )
+    run_id = connection.scalar(text("SELECT MAX(id) FROM benchmark_runs"))
+    connection.execute(
+        text(
+            "INSERT INTO tool_case_results (run_id, case_id, tool_necessity, "
+            "stop_reason, completed, tool_sequence_match, arguments_match, "
+            "final_answer_match, matched_trajectory_index, "
+            "accepted_trajectory_count, trajectory_error, "
+            "requested_tool_call_count, executed_tool_call_count, "
+            "successful_tool_call_count, provider_turn_count, provider_outcomes, "
+            "tool_outcomes, provider_telemetry) VALUES (:run_id, :case_id, "
+            "'required', 'final_response', 1, 1, 1, 1, 0, 1, NULL, 1, 1, 1, 2, "
+            "'[]', '[]', '[null, null]')"
+        ),
+        {"run_id": run_id, "case_id": case_id},
+    )
+
+
+def _check_names(engine) -> set[str]:
+    return {
+        item["name"] for item in inspect(engine).get_check_constraints("benchmark_runs")
+    }
+
+
+def test_tool_use_migration_upgrade_downgrade_reupgrade(tmp_path: Path) -> None:
+    database_url = sqlite_url(tmp_path / "tool-use.sqlite")
+    config = alembic_config(database_url)
+    command.upgrade(config, "20261209_0003")
+
+    engine = create_db_engine(database_url)
+    _insert_rag_case(engine, ", scenario_type", ", 'single_hop'")
+    with engine.connect() as connection:
+        with pytest.raises(IntegrityError):
+            connection.execute(
+                text("UPDATE benchmark_runs SET task_type = 'tool_use'")
+            )
+    engine.dispose()
+
+    # Existing rows survive; the new value is accepted, others are not.
+    command.upgrade(config, "head")
+    engine = create_db_engine(database_url)
+    try:
+        assert {"ck_benchmark_runs_task_type", "ck_benchmark_runs_run_status"} <= (
+            _check_names(engine)
+        )
+        with engine.begin() as connection:
+            assert connection.execute(
+                text("SELECT id, task_type FROM benchmark_runs")
+            ).all() == [(1, "rag")]
+            assert connection.execute(
+                text("SELECT query_id, scenario_type FROM rag_case_results")
+            ).all() == [("q1", "single_hop")]
+            _insert_tool_run(connection)
+        with engine.connect() as connection:
+            with pytest.raises(IntegrityError):
+                connection.execute(
+                    text("UPDATE benchmark_runs SET task_type = 'bogus' WHERE id = 1")
+                )
+        with engine.connect() as connection:
+            with pytest.raises(IntegrityError):
+                connection.execute(
+                    text("UPDATE benchmark_runs SET status = 'bogus' WHERE id = 1")
+                )
+    finally:
+        engine.dispose()
+
+    # Downgrading deletes tool runs and their table; RAG data stays.
+    command.downgrade(config, "20261209_0003")
+    engine = create_db_engine(database_url)
+    try:
+        assert "tool_case_results" not in inspect(engine).get_table_names()
+        assert {"ck_benchmark_runs_task_type", "ck_benchmark_runs_run_status"} <= (
+            _check_names(engine)
+        )
+        with engine.connect() as connection:
+            assert connection.execute(
+                text("SELECT id, task_type FROM benchmark_runs")
+            ).all() == [(1, "rag")]
+            assert connection.scalar(text("SELECT COUNT(*) FROM rag_case_results")) == 1
+            with pytest.raises(IntegrityError):
+                connection.execute(
+                    text("UPDATE benchmark_runs SET task_type = 'tool_use'")
+                )
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, "head")
+    engine = create_db_engine(database_url)
+    try:
+        with engine.begin() as connection:
+            _insert_tool_run(connection)
+            assert connection.scalar(text("SELECT COUNT(*) FROM tool_case_results")) == 1
+    finally:
+        engine.dispose()
+
+
+def test_tool_case_results_cascade_with_their_run(tmp_path: Path) -> None:
+    database_url = sqlite_url(tmp_path / "tool-cascade.sqlite")
+    command.upgrade(alembic_config(database_url), "head")
+    engine = create_db_engine(database_url)
+    _insert_rag_case(engine)
+    try:
+        with engine.begin() as connection:
+            _insert_tool_run(connection, "a")
+            with pytest.raises(IntegrityError):
+                with connection.begin_nested():
+                    _insert_tool_run_case(connection, run_id=2, case_id="a")
+            connection.execute(text("DELETE FROM benchmark_runs WHERE id = 2"))
+            assert connection.scalar(text("SELECT COUNT(*) FROM tool_case_results")) == 0
+    finally:
+        engine.dispose()
+
+
+def _insert_tool_run_case(connection, *, run_id: int, case_id: str) -> None:
+    connection.execute(
+        text(
+            "INSERT INTO tool_case_results (run_id, case_id, tool_necessity, "
+            "stop_reason, completed, tool_sequence_match, "
+            "accepted_trajectory_count, requested_tool_call_count, "
+            "executed_tool_call_count, successful_tool_call_count, "
+            "provider_turn_count, provider_outcomes, tool_outcomes, "
+            "provider_telemetry) VALUES (:run_id, :case_id, 'not_needed', "
+            "'final_response', 1, 1, 1, 0, 0, 0, 1, '[]', '[]', '[null]')"
+        ),
+        {"run_id": run_id, "case_id": case_id},
+    )
+
+
+def test_tool_use_migration_keeps_sample_results(tmp_path: Path) -> None:
+    # The SQLite rebuild of benchmark_runs must not cascade into child tables.
+    database_url = sqlite_url(tmp_path / "tool-use-samples.sqlite")
+    config = alembic_config(database_url)
+    command.upgrade(config, "20261209_0003")
+    engine = create_db_engine(database_url)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO provider_endpoints (name, provider_type, base_url) "
+                "VALUES ('e', 'mock', 'http://localhost')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO models (name, model_identifier, endpoint_id, "
+                "reasoning_policy, capabilities_json, "
+                "default_generation_config_json, metadata_json) "
+                "VALUES ('m', 'm', 1, 'unsupported', '{}', '{}', '{}')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO datasets (name, source_type, source_uri, split, "
+                "task_type, adapter_type, metadata_json) VALUES "
+                "('d', 'local', 'x', 'test', 'multiple_choice', 'a', '{}')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO benchmark_runs (experiment_name, model_id, dataset_id, "
+                "resolved_config_json, config_hash, seed, sample_count, "
+                "artifact_directory) VALUES ('x', 1, 1, '{}', 'h', 42, 1, 'o')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO sample_results (run_id, sample_id, request_status, "
+                "parse_status, evaluation_status, is_correct) "
+                "VALUES (1, 's1', 'succeeded', 'parsed', 'correct', 1)"
+            )
+        )
+    engine.dispose()
+
+    for target in ("head", "20261209_0003", "head"):
+        if target == "head":
+            command.upgrade(config, target)
+        else:
+            command.downgrade(config, target)
+        engine = create_db_engine(database_url)
+        try:
+            with engine.connect() as connection:
+                assert connection.execute(
+                    text("SELECT run_id, sample_id FROM sample_results")
+                ).all() == [(1, "s1")]
+                # Application connections still enforce foreign keys.
+                assert connection.scalar(text("PRAGMA foreign_keys")) == 1
+        finally:
+            engine.dispose()

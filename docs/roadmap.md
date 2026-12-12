@@ -33,8 +33,8 @@ Releases so far: `v0.2.0` (RAG evaluation through the API and worker).
 | 8 Retrieval | Done for scope | keyword/BM25/dense/hybrid + SciFact; chunking policy and span-based gold moved to future work |
 | 9 RAG generation | In progress (step 1) | Deterministic metrics, prompt registry, constrained decoding; `scenario_type` and per-type summary in `feature/rag-scenarios-lite`; no judge (future work) |
 | 10 Agentic RAG | Deferred | Future work |
-| 11 DB extension | Partial (step 2) | `task_type`, `rag_case_results`; `tool_use` task type and its result storage in `feature/api-for-ui` |
-| 12 Run API | Partial (step 2) | MCQ and RAG runs; `tool_use` (builtin toolset, MCP disabled) in `feature/api-for-ui`; `agentic_rag` deferred |
+| 11 DB extension | Done (step 2) | `task_type` (`multiple_choice`, `rag`, `tool_use`), `rag_case_results`, `tool_case_results` (migration `20261212_0004`) |
+| 12 Run API | Done (step 2) | MCQ, RAG and `tool_use` runs (built-in toolset, MCP rejected over the API); `agentic_rag` deferred |
 | 13 Worker reliability | Deferred | Future work (S3) |
 | 14 Security | Deferred | Future work (S3); UI is local-only: API and UI bound to `127.0.0.1`, CORS limited to the local UI origin |
 | 15 vLLM | Deferred | Future work (S3) |
@@ -162,7 +162,7 @@ Driven by the [API gap analysis](#api-gap-analysis) below. Suggested split:
    `abstention_attempted`). `RagRunSummary` must accept all three, keyed on
    `summary_schema_version` (absent means 1), rather than rejecting older runs.
    **Done in `feature/api-read-for-ui`** for MCQ and RAG (`ToolRunSummary`
-   waits for PR 2): `GET /api/v1/runs` (offset pagination, `task_type`/
+   added in PR 2): `GET /api/v1/runs` (offset pagination, `task_type`/
    `status`/`model_id` filters, `total`), typed `RunDetail` with safe config,
    environment and identity, `GET /api/v1/runs/{id}/trace` (409 for legacy and
    unreadable traces), CORS from `LLM_BENCHMARK_CORS_ORIGINS` (`GET`/`POST`),
@@ -175,6 +175,13 @@ Driven by the [API gap analysis](#api-gap-analysis) below. Suggested split:
 2. **`tool_use` task type:** API/worker execution with a server-controlled
    builtin toolset (MCP stays disabled over the API), resolver/preflight/
    dispatcher pattern, migration + PostgreSQL test, results route.
+   **Done in `feature/api-tool-use`:** `tool_suite_json_v1` suite files (CLI
+   `suite_path` and `tool_json` uploads), `POST /api/v1/tool-runs` (422
+   `mcp_runtime_unsupported` for MCP), worker execution with per-case
+   persistence in `tool_case_results` (a failed run keeps its partial rows),
+   `GET /api/v1/tool-runs/{id}/results`, `ToolRunDetail` and `ToolRunTrace`
+   in the read API, migration `20261212_0004`. See
+   [Tool-use API runs](architecture.md#tool-use-api-runs).
 3. **Comparison routes:** MCQ (`comparison.py`) and RAG (`rag/comparison.py`).
    The RAG route must be able to report `k` and the retrieval budget
    (`max_context_chars`) as varied fields. Today `scripts/compare_rag_runs.py`
@@ -232,7 +239,7 @@ filters, tool runs and comparison rows remain.
 | Run detail | `RunResponse` (removed in PR 1) hid `resolved_config_json` (needs a safe view without URLs/paths), environment (`environment.json`: `git_commit`, `git_dirty`, packages) and identity (RAG manifest hashes + `run_fingerprint`; MCQ has only `config_hash`); `summary` is an untyped `dict`, so generated TS types are `any`; `task_type` literal lacks `tool_use` | Detail schema with safe config, environment and identity read from the run's artifacts (path containment checked); typed per-family summary models (PR 1) |
 | Case detail | No single-case route; MCQ and RAG results are separate unpaginated lists with different shapes; RAG rows lack `scenario_type` (step 1) | Add `scenario_type` to RAG results; optional `status`/`failure_code`/`scenario_type` filters; per-case detail can stay client-side because API runs are capped at 100 samples (PR 1) |
 | Trace timeline | No endpoint; `trace.jsonl` exists only in the artifact directory | `GET /runs/{id}/trace` (optionally `?case_id=`) streams validated v2 events; 404 when absent; explicit "unsupported trace schema version" for legacy v1 (PR 1) |
-| Tool runs | No `tool_use` task type, executor, results storage or routes; tool suites are CLI-only | Task type + migration, builtin toolset only, results route (PR 2) |
+| Tool runs | No `tool_use` task type, executor, results storage or routes; tool suites are CLI-only | Task type + migration, builtin toolset only, results route (PR 2, done) |
 | Comparison | `BenchmarkComparisonService` (MCQ) has no route; RAG comparison is `scripts/compare_rag_runs` only; no tool comparison | `GET /comparisons/mcq?baseline=&candidate=` and RAG equivalent reusing the existing services (PR 3); tool comparison is optional |
 | New-run form (optional) | `POST /runs` and `POST /rag-runs` exist, but no catalog of allowed options (prompt versions, retrievers, embedding profiles, guardrail limits) | Small read-only options endpoint, added in step 3 only if the form is built |
 | All screens | Browser access blocked without CORS | CORS for the configured local UI origin only (PR 1) |
@@ -262,6 +269,35 @@ evaluation UI. Each item is a candidate for a later branch.
   endpoint allowlist (SSRF), tool risk policy, rate limits and audit. Required
   before any non-local deployment; `v1.0.0` documents the UI/API as local-only
   in its known limitations.
+
+### Tool-use follow-ups (optional before `v1.0.0`, or after)
+
+Left out of `feature/api-tool-use` to keep it small:
+
+- **Argument and final-text recording.** Tool case rows and traces keep
+  neither the argument values of the model's tool calls nor its final answer
+  text (only names, statuses, match flags and counts), so the UI case detail
+  cannot show what a real model actually called or answered. Recording both
+  bumps `TOOL_RESULT_ROW_SCHEMA_VERSION` and `TOOL_ARTIFACT_SCHEMA_VERSION`
+  (new run fingerprints) and needs the same redaction review as other stored
+  model output; it fits one separate small PR before `v1.0.0` and matters most
+  for real-model tool runs.
+- **Results filters** (`stop_reason`, `trajectory_error`) on
+  `GET /tool-runs/{id}/results`; with at most 100 cases the client can filter.
+- **Summary-level `loop_latency_ms` aggregate** (also listed below).
+- **`_validate_identity` refactor:** RAG and tool application services carry
+  near-identical copies; a shared helper is a refactor without behavior change.
+- **Tool run comparison** (optional part of PR 3).
+
+### After `v1.0.0`
+
+- **`max_wall_time_seconds` integer/float hash difference.** A CLI tool config
+  that omits `max_wall_time_seconds` keeps the unvalidated default `60` (an
+  integer), while any validated value, from YAML or the API, is `60.0`.
+  Canonical hashing treats them differently, so the same budget gives different
+  `suite_hash` and `config_hash` (and run fingerprints). Normalizing it changes
+  existing CLI hashes, so it needs its own version bump and release, not a
+  silent fix.
 
 ### Smaller follow-ups noted during 2.1 (not scheduled)
 

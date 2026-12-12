@@ -12,6 +12,7 @@ from .repositories import (
     ProviderEndpointRepository,
     RagCaseResultRepository,
     SampleResultRepository,
+    ToolCaseResultRepository,
 )
 
 
@@ -23,6 +24,7 @@ class RegistryRepositories:
     runs: BenchmarkRunRepository
     samples: SampleResultRepository
     rag_cases: RagCaseResultRepository
+    tool_cases: ToolCaseResultRepository
 
 
 def create_registry_repositories(
@@ -39,4 +41,5 @@ def create_registry_repositories(
         runs=BenchmarkRunRepository(session_factory),
         samples=SampleResultRepository(session_factory),
         rag_cases=RagCaseResultRepository(session_factory),
+        tool_cases=ToolCaseResultRepository(session_factory),
     )

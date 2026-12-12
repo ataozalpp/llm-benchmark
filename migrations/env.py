@@ -35,10 +35,24 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+def _require_foreign_key_integrity(connection) -> None:
+    """Fail the migration (and roll it back) if a rebuild broke a reference."""
+    if connection.exec_driver_sql("PRAGMA foreign_key_check").first() is not None:
+        raise RuntimeError("Migration left rows with broken foreign keys.")
+
+
 def run_migrations_online() -> None:
     connectable = create_db_engine(get_migration_database_url())
     try:
         with connectable.connect() as connection:
+            sqlite = connection.dialect.name == "sqlite"
+            if sqlite:
+                # Batch migrations rebuild tables on SQLite. With foreign keys
+                # on, dropping the old parent table runs ON DELETE CASCADE and
+                # deletes child rows (e.g. rag_case_results). The pragma only
+                # takes effect outside a transaction, so set it first.
+                connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+                connection.commit()
             context.configure(
                 connection=connection,
                 target_metadata=target_metadata,
@@ -46,6 +60,8 @@ def run_migrations_online() -> None:
             )
             with context.begin_transaction():
                 context.run_migrations()
+                if sqlite:
+                    _require_foreign_key_integrity(connection)
     finally:
         connectable.dispose()
 

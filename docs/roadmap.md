@@ -168,6 +168,10 @@ Driven by the [API gap analysis](#api-gap-analysis) below. Suggested split:
    unreadable traces), CORS from `LLM_BENCHMARK_CORS_ORIGINS` (`GET`/`POST`),
    `GET /health`; no migration. See
    [Read API for the results UI](architecture.md#read-api-for-the-results-ui).
+   **Real RAG runs in the database** (`chore/kelpline-api-parity`): the five
+   Kelpline real-model baseline runs re-executed through API + worker on local
+   SQLite, case-for-case identical to the CLI runs; see
+   [Kelpline API/worker parity](validation.md#kelpline-apiworker-parity-2026-12-12).
 2. **`tool_use` task type:** API/worker execution with a server-controlled
    builtin toolset (MCP stays disabled over the API), resolver/preflight/
    dispatcher pattern, migration + PostgreSQL test, results route.
@@ -196,6 +200,8 @@ Driven by the [API gap analysis](#api-gap-analysis) below. Suggested split:
 
 - Seed script that produces demo data (synthetic/mock runs labelled as
   pipeline validation, not model quality).
+  Starts from `scripts/seed_kelpline_api_runs.py`, which needs `httpx`, so far only
+  in the `dev` extra: move it to a runtime/seed extra (or drop it) here.
 - README rewritten; methodology, metrics glossary, known limitations,
   screenshots.
 - `pyproject` version bump; annotated tag `v1.0.0` and GitHub Release.

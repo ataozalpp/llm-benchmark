@@ -116,9 +116,44 @@ def _json(response: httpx.Response, action: str) -> Any:
         raise SeedError(f"{action} returned invalid JSON") from None
 
 
-def _request(client: httpx.Client, method: str, url: str, action: str, **kwargs) -> Any:
+# Transient connection errors (for example a keep-alive connection the server
+# closed between polls) on idempotent GETs are retried a few times. POSTs are
+# never retried: a POST whose response was lost may already have created a run.
+GET_ATTEMPTS = 4
+RETRY_DELAY_SECONDS = 1.0
+TRANSIENT_ERRORS = (httpx.ReadError, httpx.RemoteProtocolError, httpx.ConnectError)
+
+
+def _send(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    *,
+    retry_sleep: Callable[[float], None] = time.sleep,
+    **kwargs,
+) -> httpx.Response:
+    attempts = GET_ATTEMPTS if method == "GET" else 1
+    for attempt in range(1, attempts + 1):
+        try:
+            return client.request(method, url, **kwargs)
+        except TRANSIENT_ERRORS:
+            if attempt == attempts:
+                raise
+            retry_sleep(RETRY_DELAY_SECONDS * attempt)
+    raise AssertionError("unreachable")
+
+
+def _request(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    action: str,
+    *,
+    retry_sleep: Callable[[float], None] = time.sleep,
+    **kwargs,
+) -> Any:
     try:
-        response = client.request(method, url, **kwargs)
+        response = _send(client, method, url, retry_sleep=retry_sleep, **kwargs)
     except httpx.HTTPError as error:
         raise SeedError(f"{action} failed: {type(error).__name__}: {error}") from None
     return _json(response, action)
@@ -150,7 +185,7 @@ def check_lm_studio(client: httpx.Client, model_identifier: str) -> dict[str, An
     header are recorded when available and ``null`` otherwise.
     """
     try:
-        response = client.get("models")
+        response = _send(client, "GET", "models")
     except httpx.HTTPError as error:
         raise SeedError(f"Model endpoint unreachable: {type(error).__name__}") from None
     payload = _json(response, "Listing endpoint models")
@@ -369,7 +404,13 @@ def wait_run(
 ) -> dict[str, Any]:
     deadline = clock() + timeout_seconds
     while True:
-        detail = _request(client, "GET", f"/api/v1/runs/{run_id}", f"Polling run {run_id}")
+        detail = _request(
+            client,
+            "GET",
+            f"/api/v1/runs/{run_id}",
+            f"Polling run {run_id}",
+            retry_sleep=sleep,
+        )
         if detail.get("status") in TERMINAL_STATUSES:
             return detail
         if clock() >= deadline:
@@ -414,7 +455,7 @@ def seed(
     specs: tuple[RunSpec, ...] = RUN_MATRIX,
     suite_path: Path = SUITE_PATH,
     resubmit: bool = False,
-    poll_seconds: float = 5.0,
+    poll_seconds: float = 3.0,
     timeout_seconds: float = 1800.0,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
@@ -486,7 +527,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-identifier")
     parser.add_argument("--local-settings", type=Path, default=DEFAULT_LOCAL_SETTINGS)
     parser.add_argument("--only", nargs="+", metavar="LABEL")
-    parser.add_argument("--poll-seconds", type=float, default=5.0)
+    parser.add_argument("--poll-seconds", type=float, default=3.0)
     parser.add_argument("--timeout-minutes", type=float, default=30.0)
     parser.add_argument("--out-file", type=Path, default=DEFAULT_OUT_FILE)
     parser.add_argument(

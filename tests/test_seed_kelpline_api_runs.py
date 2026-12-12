@@ -13,6 +13,7 @@ from scripts.seed_kelpline_api_runs import (
     EXPECTED_CORPUS_HASH,
     EXPECTED_SUITE_HASH,
     GENERATION_DEFAULTS,
+    GET_ATTEMPTS,
     RUN_MATRIX,
     SUITE_PATH,
     SeedError,
@@ -23,6 +24,7 @@ from scripts.seed_kelpline_api_runs import (
     resolve_model_identifier,
     seed,
     submit_rag_run,
+    wait_run,
 )
 
 MODEL = "test-model"
@@ -321,3 +323,57 @@ def test_main_writes_out_file(services, tmp_path, monkeypatch):
     written = json.loads(out_file.read_text(encoding="utf-8"))
     assert [run["label"] for run in written["runs"]] == ["bm25-k4-v3"]
     assert written["runs"][0]["artifact_run_id"] == "art100"
+
+
+def flaky(services, *, path_prefix, failures, error=httpx.ReadError):
+    """Raise a transient connection error for the first matching requests."""
+    calls = {"count": 0}
+
+    def handle(request):
+        if request.url.path.startswith(path_prefix):
+            calls["count"] += 1
+            if calls["count"] <= failures:
+                raise error("connection aborted", request=request)
+        return services.handle(request)
+
+    return handle, calls
+
+
+def test_get_is_retried_after_transient_errors(services):
+    run_seed(services, specs=RUN_MATRIX[:1])
+    handle, calls = flaky(services, path_prefix="/api/v1/runs/", failures=2)
+    api = httpx.Client(base_url="http://api.test", transport=httpx.MockTransport(handle))
+    sleeps = []
+
+    detail = wait_run(api, 100, poll_seconds=3, timeout_seconds=60, sleep=sleeps.append)
+
+    assert detail["status"] == "completed"
+    assert calls["count"] == 3
+    assert len(sleeps) == 2
+
+
+def test_get_fails_once_retries_are_exhausted(services):
+    run_seed(services, specs=RUN_MATRIX[:1])
+    handle, calls = flaky(
+        services,
+        path_prefix="/api/v1/runs/",
+        failures=GET_ATTEMPTS,
+        error=httpx.RemoteProtocolError,
+    )
+    api = httpx.Client(base_url="http://api.test", transport=httpx.MockTransport(handle))
+
+    with pytest.raises(SeedError, match="Polling run 100 failed: RemoteProtocolError"):
+        wait_run(api, 100, poll_seconds=3, timeout_seconds=60, sleep=lambda _: None)
+    assert calls["count"] == GET_ATTEMPTS
+
+
+def test_post_is_never_retried(services):
+    handle, calls = flaky(
+        services, path_prefix="/api/v1/rag-runs", failures=1, error=httpx.ConnectError
+    )
+    api = httpx.Client(base_url="http://api.test", transport=httpx.MockTransport(handle))
+
+    with pytest.raises(SeedError, match="Submitting bm25-k4-v3 failed: ConnectError"):
+        submit_rag_run(api, RUN_MATRIX[0], model_id=1, dataset_id=1, resubmit=True)
+    assert calls["count"] == 1
+    assert services.runs == []

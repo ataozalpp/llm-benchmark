@@ -54,6 +54,8 @@ The implementation currently provides two execution paths:
 | Comparison service | `src/llm_benchmark/comparison.py` | Read two completed runs through reader protocols, validate strict comparability, and return immutable comparisons |
 | FastAPI boundary | `src/llm_benchmark/api/` | Strict schemas, dependency wiring, thin CRUD and Run routes, safe HTTP errors |
 | Read API views | `src/llm_benchmark/api/run_views.py`, `api/trace_schemas.py`, `api/cors.py` | Typed run list/detail/trace responses for the UI, safe config allowlist, CORS origins from the environment |
+| Tool suite files | `src/llm_benchmark/tool_use/suite_file.py` | Strict `tool_suite_json_v1` loader shared by CLI `suite_path` configs and uploaded tool suites |
+| Tool API runs | `src/llm_benchmark/tool_use/run_resolution.py`, `run_preflight.py`, `application.py`, `api/tool_run_routes.py` | Registered tool-use runs with the built-in local toolset: resolution, bounded preflight, worker lifecycle with per-case persistence, results route |
 | Run artifact reader | `src/llm_benchmark/run_artifacts.py` | Read `environment.json`, `manifest.json` and `trace.jsonl` of an API run with path containment and size limits |
 
 ## Overall architecture
@@ -143,8 +145,8 @@ MCQ, RAG, and tool runs write `trace.jsonl` in one shared schema defined in
 `src/llm_benchmark/trace.py` and persisted through
 `src/llm_benchmark/trace_storage.py`. The trace is diagnostic lifecycle data:
 `results.jsonl` stays the authoritative per-case result and `summary.json` the
-aggregate. Traces are artifact-only; there is no trace table. MCQ and RAG API
-runs serve their trace through `GET /api/v1/runs/{id}/trace`, which reads the
+aggregate. Traces are artifact-only; there is no trace table. MCQ, RAG and
+tool-use API runs serve their trace through `GET /api/v1/runs/{id}/trace`, which reads the
 artifact and answers 409 `unsupported_trace_schema_version` for legacy traces
 (see [Trace route](#trace-route)).
 
@@ -1136,13 +1138,15 @@ framework-free artifact reader in `run_artifacts.py`. No migration was needed.
 | --- | --- | --- |
 | `GET /health` | `HealthResponse {status: "ok"}` | Liveness only, outside `/api/v1`; never touches the database |
 | `GET /api/v1/runs` | `RunListPage {items, total, limit, offset}` | `limit` 1–100 (default 50), `offset` ≥ 0, filters `task_type`, `status`, `model_id`; order `created_at DESC, id DESC`; `total` counts every run matching the filters |
-| `GET /api/v1/runs/{id}` | `RunDetail` = `McqRunDetail` \| `RagRunDetail` on `task_type` | 404 for an unknown id |
-| `GET /api/v1/runs/{id}/trace` | `RunTrace` = `McqRunTrace` \| `RagRunTrace` on `task_type` | `limit` 1–1000 (default 500), `offset`, optional `sample_id` |
-| `POST /api/v1/runs`, `POST /api/v1/rag-runs` | `RunListItem` | The untyped `RunResponse` was removed |
+| `GET /api/v1/runs/{id}` | `RunDetail` = `McqRunDetail` \| `RagRunDetail` \| `ToolRunDetail` on `task_type` | 404 for an unknown id |
+| `GET /api/v1/runs/{id}/trace` | `RunTrace` = `McqRunTrace` \| `RagRunTrace` \| `ToolRunTrace` on `task_type` | `limit` 1–1000 (default 500), `offset`, optional `sample_id` |
+| `POST /api/v1/runs`, `POST /api/v1/rag-runs`, `POST /api/v1/tool-runs` | `RunListItem` | The untyped `RunResponse` was removed |
+| `GET /api/v1/tool-runs/{id}/results` | `list[ToolCaseResultResponse]` | Execution order (`id` ascending); 409 for another family, naming its results route |
 
 `RunListItem` is compact: id, experiment name, task type, status, model
 (`id`, `name`, `model_identifier`), dataset (`id`, `name`), `prompt_version`,
-`retriever` and `k` (RAG only, null for MCQ), `case_count` (the run's
+`retriever` and `k` (RAG only, null for MCQ and tool-use runs; tool-use runs
+also have a null `prompt_version`), `case_count` (the run's
 `sample_count`), `created_at`, `started_at`, `finished_at` (the stored
 `completed_at`) and `error_type`. Summary, config, error message and artifact
 directory are not in the list. Soft-deleted models and datasets still show
@@ -1192,11 +1196,26 @@ Token, reasoning, TTFT, latency and error-type fields keep their stored names;
 missing telemetry is null. The dataset manifest inside the MCQ summary (it
 contains the storage key) is not returned.
 
+**Tool-use summary.** `ToolRunSummary` reads the stored artifact-schema-3
+summary as is: `case_count`; the rates `completion`, `tool_sequence_match`,
+`argument_match` (among sequence matches), `final_answer_match` (among
+completed cases), `trajectory_match`, `tool_use_when_required` (among
+required-tool cases), `tool_abstention_when_not_needed` (among no-tool cases)
+and `all_case_final_answer_accuracy` (over all cases); the unavailable and call
+counts; `stop_reason_counts` as the stored `[{reason, count}]` list;
+`trajectory_error_counts` as `{category: {count, denominator, rate}}`;
+`token_usage` per count as `{observed_sum, measured_turn_count,
+total_turn_count}` (`observed_sum` null when no turn reported it); `synthetic`,
+`wall_time_ms` and `artifact_run_id`. There is no composite score and no
+summary-level loop latency. A failed tool run has no summary
+(`summary_status: absent`) but keeps the case rows recorded before the
+failure; see [Tool-use API runs](#tool-use-api-runs).
+
 ### Safe config view
 
-The stored `resolved_config_json` is validated with `RunConfig` or
-`RagRunConfig` and then copied into explicit allowlist models
-(`McqSafeConfig`, `RagSafeConfig`), so a new config field is not exposed until
+The stored `resolved_config_json` is validated with `RunConfig`,
+`RagRunConfig` or `ToolRunConfig` and then copied into explicit allowlist
+models (`McqSafeConfig`, `RagSafeConfig`, `ToolSafeConfig`), so a new config field is not exposed until
 it is added on purpose. A config that no longer validates is returned as
 `config: null`. Each view lists what it left out in `redacted_fields`:
 
@@ -1211,6 +1230,14 @@ it is added on purpose. A config that no longer validates is returned as
 | RAG | `output_dir` | File path |
 | RAG | `model.base_url` | Provider URL |
 | RAG | `model.credential_env_var` | Credential variable name |
+| Tool | `suite_path` | File path or storage key (`suite` is null for an uploaded suite; the identity's `suite` carries its `suite_id`) |
+| Tool | `output_dir` | File path |
+| Tool | `model.base_url` | Provider URL |
+| Tool | `model.credential_env_var` | Credential variable name |
+
+`ToolSafeConfig` shows `schema_version`, `suite`, `provider`, `model`,
+`max_wall_time_seconds` and `runtime`. `mcp_profile` is not shown: API tool
+runs never use MCP.
 
 The endpoint registration's URL is not returned either; the model appears only
 as id, name and identifier.
@@ -1229,8 +1256,8 @@ the trace at 16 MiB.
 
 - `available`: the run directory exists inside the output root. Individual
   fields can still be null: `environment` is null when `environment.json` is
-  missing, oversized, malformed or of an unexpected shape, and a RAG
-  `identity` is null when `manifest.json` is.
+  missing, oversized, malformed or of an unexpected shape, and a RAG or
+  tool-use `identity` is null when `manifest.json` is.
 - `absent`: there is no run directory yet (a queued or running run records
   the output root itself) or it was removed.
 - `rejected`: the recorded directory, or a file in it, escapes the output
@@ -1254,6 +1281,13 @@ the trace at 16 MiB.
   `prompt_template_hash`, `prompt_version`, `parser_version`,
   `evaluator_version`. It is null without a summary and, because it does not
   come from a file, it stays filled when `artifacts_status` is `rejected`.
+- Tool-use identity comes from `manifest.json`: `run_fingerprint`,
+  `suite_hash`, `tool_catalog_hash`, `config_hash` (the manifest's identity
+  config hash, not the stored request `config_hash` of the run detail),
+  `evaluator_version`, `runtime_version`, `artifact_schema_version`,
+  `runtime_metadata_hash` (MCP runs only, so null for API runs), `suite`,
+  `runtime_type`, `synthetic`, `manifest_status`, `trace_status`,
+  `artifact_run_id`.
 
 ### Trace route
 
@@ -1261,8 +1295,10 @@ The whole `trace.jsonl` is validated line by line against the version 2
 models in `api/trace_schemas.py` (one `event_type`-discriminated union per
 family; a test compares each payload model with `trace.payload_fields`). Then
 the `sample_id` filter is applied, then `offset` and `limit`; `total` is the
-number of events after the filter. Tool traces are not served because tool
-runs are not API runs.
+number of events after the filter. Tool traces have the tool family's events
+(`model_request` with `turn`, `model_response`, `tool_call`, `tool_result`,
+an empty `final_answer` marker, `task_evaluation`, `scenario_completed`); they
+never contain prompts, arguments, tool results or final-answer text.
 
 | Condition | Status | `code` |
 | --- | --- | --- |
@@ -1284,6 +1320,83 @@ configuration is invalid" 409. Error bodies never contain a path.
 origin must be `http(s)://host[:port]` without path, query or credentials;
 `*` or any invalid value fails at startup. The middleware allows only `GET`
 and `POST`, only the `Content-Type` request header, and no credentials.
+
+## Tool-use API runs
+
+Registered tool-use runs ("tool-use lite") run only the built-in local
+toolset (`calculator`, `lookup_city_code`) with a mock (scripted demo
+provider) or OpenAI-compatible endpoint. The MCP runtime stays CLI-only.
+
+**Suite file.** `tool_use/suite_file.py` loads `tool_suite_json_v1`:
+`{schema_version: 1, suite_id, cases: [...]}`, each case with `case_id`,
+`user_text`, `available_tools`, `policy {max_provider_turns,
+max_tool_calls}`, `tool_necessity` (`required` | `not_needed`),
+`accepted_trajectories` (lists of `{name, arguments}`) and
+`expected_final_text`. Field names match the manifest's suite snapshot, so a
+file and the equal built-in suite have the same `suite_hash`
+(`data/fixtures/tool/example_tools_v2.json` equals `example-tools-v2`). The
+loader rejects unknown fields, duplicate keys, NaN, files over 1 MiB, more
+than 1000 cases, duplicate case ids, tools outside the built-in registry, and
+expected arguments that the tool's argument model rejects. The wall-time
+budget is a run setting, not part of the file. CLI configs may use
+`suite_path` (relative to the config file) instead of `suite`; `suite_path` is
+a location and stays out of `config_hash`.
+
+**Upload and submission.** `POST /api/v1/datasets/upload` with
+`file_format=tool_json` registers a `tool_use` dataset (`adapter_type`
+`tool_suite_json_v1`) with metadata `suite_id`, `case_count`, `tool_names`,
+`required_case_count` and `not_needed_case_count` (no `suite_hash`: it covers
+the per-run wall-time budget). `POST /api/v1/tool-runs` takes
+`experiment_name`, `model_id`, `dataset_id`, `max_wall_time_seconds`
+(default 60) and `runtime`:
+
+- `runtime: "mcp_stdio"` is rejected with 422 `mcp_runtime_unsupported`
+  before any registration is read.
+- The config comes from registrations only: the storage key as `suite_path`,
+  `outputs/api/tool` as output directory, the mock endpoint as the
+  `synthetic` provider, and for OpenAI-compatible endpoints the registered
+  model with temperature 0, `max_output_tokens` 512 and `timeout_seconds` 30
+  unless the model's defaults set them. Endpoints with a credential variable
+  and non-zero temperatures are rejected with 409; a timeout above the wall
+  time with 422 `invalid_tool_run_request`.
+- Preflight (`ToolRunGuardrailPolicy`) verifies the stored file and rejects,
+  with 422 `run_guardrail_violation`, more than 100 cases, a wall time above
+  120 s, and case policies above 8 provider turns or 8 tool calls. A rejected
+  request creates no run row and no artifact directory.
+
+**Execution.** The worker's `TaskTypeDispatcher` routes `tool_use` runs to
+`tool_use/application.py:ToolApplicationService`. It re-validates the stored
+config and its hash, requires the local runtime and an uploaded suite, checks
+the registrations, verifies the stored file, and calls
+`run_service.execute_tool_benchmark`. Each case row is written to
+`results.jsonl` and then persisted to `tool_case_results` in its own short
+transaction (`on_case_recorded`); no transaction is open during provider or
+tool calls. Provider failures, invalid responses and limit stops are result
+rows; only unexpected errors fail the run.
+
+**Partial rows on failure.** Unlike multiple-choice and RAG runs, which
+insert all case rows at the end, a tool-use run that fails part-way keeps
+the rows recorded before the failure. The run is `failed`, has no summary
+(`summary_status: absent`), its artifact directory and `manifest.json`
+(`status: failed`) are kept, and `GET /api/v1/tool-runs/{id}/results`
+returns the partial rows in execution order.
+
+**`tool_case_results`.** One row per case, mirroring the `results.jsonl` row
+(schema 3) field for field: `case_id` (unique per run), `tool_necessity`,
+`stop_reason` (indexed with the run), `completed`, `tool_sequence_match`,
+`arguments_match`, `final_answer_match`, `matched_trajectory_index`,
+`accepted_trajectory_count`, `trajectory_error`, the requested, executed and
+successful call counts, `provider_turn_count`, and JSON `provider_outcomes`,
+`tool_outcomes` and `provider_telemetry` (null entries kept; no derived
+totals). The final answer text is not stored, as in the CLI artifacts.
+Migration `20261212_0004` adds the table and `tool_use` to the
+`benchmark_runs.task_type` CHECK constraint (a VARCHAR, not a native enum);
+its downgrade deletes tool-use runs.
+
+**CLI parity.** The same suite file through the CLI (`suite_path`) and the
+API gives the same `suite`, `suite_hash`, `tool_catalog_hash`, `config_hash`,
+`run_fingerprint`, case rows (except loop latencies) and summary (except
+`run_id` and `wall_time_ms`); a test checks this.
 
 ## Uploaded dataset ingestion and execution
 
@@ -1751,6 +1864,10 @@ runs share `benchmark_runs` with multiple-choice runs through
 `BenchmarkApplicationService` or `rag/application.py:RagApplicationService`.
 RAG case results live in `rag_case_results`, separate from the MCQ-shaped
 `sample_results`; answerability and the optional `scenario_type` are copied
-from the verified suite. The strict comparison service accepts multiple-choice runs
-only. The API package still does not import SQLAlchemy or ORM models. See
+from the verified suite. Tool-use runs are routed to
+`tool_use/application.py:ToolApplicationService` and keep their case rows in
+`tool_case_results`; the API, worker and tool application modules never import
+MCP (a subprocess test checks `sys.modules`). The strict comparison service
+accepts multiple-choice runs only. No module in the API package imports
+SQLAlchemy or ORM models (a test checks every file). See
 [RAG](rag.md#api-and-worker-runs).

@@ -3,13 +3,13 @@
 Each model mirrors one payload dataclass of ``llm_benchmark.trace`` field for
 field; a test compares them with ``trace.payload_fields`` so the two cannot
 drift. Within one family the event type alone selects the payload, so every
-family is an ``event_type``-discriminated union. Tool traces are not served:
-tool runs are not part of the API.
+family is an ``event_type``-discriminated union. Tool traces carry no prompt,
+argument, tool result or final-answer text: the recorder never writes them.
 """
 
 from __future__ import annotations
 
-from typing import Annotated, Literal, Union
+from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -50,6 +50,10 @@ class RagModelRequestData(TraceModel):
     context_char_count: Count | None
 
 
+class ToolModelRequestData(TraceModel):
+    turn: Count | None
+
+
 class McqModelResponseData(TraceModel):
     request_status: str | None
     input_tokens: int | None
@@ -72,6 +76,43 @@ class RagModelResponseData(TraceModel):
     latency_ms: float | None
 
 
+class ToolModelResponseData(TraceModel):
+    request_status: str | None
+    error_type: str | None
+    normalization_error_type: str | None
+    loop_latency_ms: float | None = Field(
+        description="Measured by the tool loop around the provider call."
+    )
+
+
+class ToolCallData(TraceModel):
+    call_id: str | None
+    tool_name: str | None
+
+
+class ToolResultData(TraceModel):
+    call_id: str | None
+    tool_name: str | None
+    tool_status: str | None
+    error_type: str | None
+    loop_latency_ms: float | None
+
+
+def _drop_empty_properties(schema: dict[str, Any]) -> None:
+    # A closed object with no fields; an empty "properties" map would read as
+    # an open schema to generators.
+    if schema.get("properties") == {}:
+        del schema["properties"]
+
+
+class ToolFinalAnswerData(TraceModel):
+    """Marks that the loop produced a final response; the text is not traced."""
+
+    model_config = ConfigDict(
+        extra="forbid", strict=True, json_schema_extra=_drop_empty_properties
+    )
+
+
 class RagFinalAnswerData(TraceModel):
     parse_status: str | None
     citation_count: Count | None
@@ -86,6 +127,15 @@ class McqEvaluationData(TraceModel):
 class RagEvaluationData(TraceModel):
     evaluation_status: str | None
     answer_exact_match: bool | None
+
+
+class ToolEvaluationData(TraceModel):
+    tool_necessity: str | None
+    trajectory_error: str | None
+    matched_trajectory_index: Count | None
+    tool_sequence_match: bool | None
+    arguments_match: bool | None
+    final_answer_match: bool | None
 
 
 class McqScenarioCompletedData(TraceModel):
@@ -184,6 +234,41 @@ class RagScenarioCompletedEvent(TraceEventBase):
     data: ScenarioCompletedData
 
 
+class ToolModelRequestEvent(TraceEventBase):
+    event_type: Literal["model_request"]
+    data: ToolModelRequestData
+
+
+class ToolModelResponseEvent(TraceEventBase):
+    event_type: Literal["model_response"]
+    data: ToolModelResponseData
+
+
+class ToolCallEvent(TraceEventBase):
+    event_type: Literal["tool_call"]
+    data: ToolCallData
+
+
+class ToolResultEvent(TraceEventBase):
+    event_type: Literal["tool_result"]
+    data: ToolResultData
+
+
+class ToolFinalAnswerEvent(TraceEventBase):
+    event_type: Literal["final_answer"]
+    data: ToolFinalAnswerData
+
+
+class ToolEvaluationEvent(TraceEventBase):
+    event_type: Literal["task_evaluation"]
+    data: ToolEvaluationData
+
+
+class ToolScenarioCompletedEvent(TraceEventBase):
+    event_type: Literal["scenario_completed"]
+    data: ScenarioCompletedData
+
+
 McqTraceEvent = Annotated[
     Union[
         ScenarioStartedEvent,
@@ -206,6 +291,21 @@ RagTraceEvent = Annotated[
         RagFinalAnswerEvent,
         RagEvaluationEvent,
         RagScenarioCompletedEvent,
+        TraceErrorEvent,
+    ],
+    Field(discriminator="event_type"),
+]
+
+ToolTraceEvent = Annotated[
+    Union[
+        ScenarioStartedEvent,
+        ToolModelRequestEvent,
+        ToolModelResponseEvent,
+        ToolCallEvent,
+        ToolResultEvent,
+        ToolFinalAnswerEvent,
+        ToolEvaluationEvent,
+        ToolScenarioCompletedEvent,
         TraceErrorEvent,
     ],
     Field(discriminator="event_type"),
@@ -234,7 +334,14 @@ class RagRunTrace(_RunTraceBase):
     events: list[RagTraceEvent]
 
 
-RunTrace = Annotated[McqRunTrace | RagRunTrace, Field(discriminator="task_type")]
+class ToolRunTrace(_RunTraceBase):
+    task_type: Literal["tool_use"]
+    events: list[ToolTraceEvent]
+
+
+RunTrace = Annotated[
+    McqRunTrace | RagRunTrace | ToolRunTrace, Field(discriminator="task_type")
+]
 
 
 class TraceConflictBody(BaseModel):

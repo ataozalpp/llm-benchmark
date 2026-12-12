@@ -4,6 +4,77 @@ This document summarizes completed software and local operational validation.
 The real-model results are small diagnostic smoke runs, not statistically
 sufficient model benchmarks.
 
+## Tool-use API checkpoint (2026-12-12)
+
+`feature/api-tool-use`: the `tool_use` task type through the API, the database
+and the worker, with the built-in local toolset only (see
+[Tool-use API runs](architecture.md#tool-use-api-runs)).
+
+- `ruff check .`: passed. Offline `pytest -q` (forced-offline Hugging Face
+  variables): **4213 passed, 16 skipped** (main: 4107 passed, 13 skipped). The
+  three new skips are the PostgreSQL tests below, which need
+  `LLM_BENCHMARK_TEST_POSTGRES_URL`.
+- New tests: suite-file format and rejection (`test_tool_suite_file.py`),
+  `suite_path` and the case-recorded hook (`test_tool_run_service.py`), the
+  migration and repository (`test_database.py`, `test_repositories.py`), and
+  the API and worker end to end (`test_tool_api.py`): database rows equal the
+  `results.jsonl` rows field for field, rows come back in execution order,
+  provider failures are rows, a failed run keeps its partial rows with
+  `summary_status: absent`, MCP is rejected with 422
+  `mcp_runtime_unsupported`, rejected requests create no run or directory,
+  the CLI and API runs of one suite file agree on `suite_hash`,
+  `tool_catalog_hash`, `config_hash`, `run_fingerprint`, rows and summary, and
+  a subprocess check finds neither `mcp` nor `mcp_integration` in
+  `sys.modules` after importing the API, worker and tool application modules.
+  The trace drift test now covers all 19 payload classes, including the six
+  tool payloads.
+- SQLite migration: `20261212_0004` upgrade, downgrade to `20261209_0003`
+  (tool-use runs deleted, RAG and multiple-choice rows kept, CHECK restored)
+  and re-upgrade, as tests. Regression on a copy of `runtime/llm_benchmark.db`
+  (5 RAG runs, 110 `rag_case_results`): every table hashed identically after
+  the upgrade, and the downgraded copy matched the original. The original file
+  was not touched.
+- PostgreSQL (maintainer, local Compose, `llm_benchmark_test`):
+  `pytest tests/test_postgresql.py` **14 passed**, including the CHECK
+  constraint with `tool_use` (no native enum type), a tool case round trip,
+  and downgrade to `20261209_0003` and re-upgrade.
+- Synthetic (demo provider) results validate the pipeline only; the demo
+  provider is scripted for the example suites and is not a model-quality
+  claim. No real-model requests were made for this step.
+
+### SQLite migration cascade check (2026-12-12)
+
+Found while writing `20261212_0004`: on SQLite, Alembic batch mode rebuilds a
+table (create a copy, copy rows, drop the old table, rename). The engine turns
+foreign keys on for every connection, including the migration connection, so
+dropping the old parent table ran `ON DELETE CASCADE` and deleted its child
+rows. The first version of `20261212_0004` emptied `rag_case_results` and
+`sample_results` that way; tests caught it before any commit.
+
+Earlier migrations, checked without changing them (scratch copies of commit
+`ef90b8c`, with the `env.py` from before the fix; one multiple-choice run with
+one `sample_results` row):
+
+| Migration | Table rebuilt | Effect with the old `env.py` |
+| --- | --- | --- |
+| `20261110_0002` upgrade | `benchmark_runs` | every `sample_results` row deleted (1 → 0) |
+| `20261110_0002` downgrade | `benchmark_runs` | every `sample_results` row deleted (1 → 0) |
+| `20261209_0003` upgrade and downgrade | `rag_case_results` | none: no table references it |
+
+Data was lost only on SQLite, and only in databases that held
+multiple-choice runs with sample results when `20261110_0002` was applied or
+rolled back. PostgreSQL alters tables in place and was never affected. The
+local `runtime/llm_benchmark.db` has no multiple-choice runs (only the five
+RAG runs), so nothing was lost there. The earlier `20261110_0002` tests
+passed because none of them inserted `sample_results` before upgrading.
+
+The fix is in `migrations/env.py`: on SQLite, foreign keys are turned off
+before the migration transaction, and after the migrations
+`PRAGMA foreign_key_check` must return no row, otherwise the migration fails
+and rolls back. Application connections still enforce foreign keys (tested).
+The same experiment on the fixed tree keeps every row (1 → 1 up, 2 → 2 down),
+and a test now checks that `sample_results` survives the tool-use migration.
+
 ## Kelpline API/worker parity (2026-12-12)
 
 `chore/kelpline-api-parity`. The five runs of the

@@ -38,6 +38,23 @@
   require an explicit `LLM_BENCHMARK_TEST_POSTGRES_URL` whose database name
   ends in `_test`. The bounded migration, repository, and uploaded-dataset Run
   API integration gates have been validated against PostgreSQL.
+- SQLite migrations run with foreign keys off (since `feature/api-tool-use`,
+  in `migrations/env.py`). SQLite applies most `ALTER TABLE` changes by
+  rebuilding the table; with foreign keys on, dropping the old parent table
+  runs `ON DELETE CASCADE` and deletes the child rows. Before this change,
+  migration `20261110_0002` (upgrade and downgrade both rebuild
+  `benchmark_runs`) would delete every `sample_results` row of a SQLite
+  database that had multiple-choice runs with results at the time it ran.
+  `20261209_0003` rebuilds only `rag_case_results`, which no table
+  references, and was not affected; PostgreSQL never rebuilds tables and was
+  not affected. `env.py` now checks `PRAGMA foreign_key_check` after the
+  migrations and fails (rolls back) on any broken reference. See
+  [Validation](validation.md#sqlite-migration-cascade-check-2026-12-12).
+- Registered tool-use runs use the built-in local toolset only; the MCP
+  runtime is CLI-only and rejected by the API. Their case rows are persisted
+  one at a time as the suite runs, so a failed tool run keeps the rows
+  recorded before the failure (multiple-choice and RAG runs insert all rows at
+  the end). The final-answer text is not stored.
 - Endpoint, model, and dataset deletion is soft. Historical benchmark runs are
   preserved.
 - Repository writes use explicit short transactions. Provider execution does

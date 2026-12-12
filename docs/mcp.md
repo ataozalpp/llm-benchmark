@@ -18,8 +18,12 @@ benchmark discovers the tool and maps its responses into its own tool contracts.
 
 The supplied demos use synthetic behavior and do not call a real LLM. Obtaining
 `17 * 23 = 391` validates software integration, not model quality. MCP runtime
-selection is supported by the `tool-run` CLI. API and worker integration remain
-outside this path.
+selection is supported by the `tool-run` CLI only. Registered tool-use runs
+over the API and worker use the built-in local toolset; `POST
+/api/v1/tool-runs` with `runtime: "mcp_stdio"` is rejected with 422
+`mcp_runtime_unsupported`, and the API, worker and tool application modules
+never import the MCP SDK or `mcp_integration` (see
+[Tool-use API runs](architecture.md#tool-use-api-runs)).
 
 ## Architecture and files
 
@@ -383,11 +387,12 @@ Run the budget-specific checks with:
    server-exit detection test. Do not claim hard process-termination guarantees.
 2. Expand real-model validation beyond the three diagnostic Qwen repeats;
    broader suites and recorded serving settings are needed for quality claims.
-3. Treat additional server profiles and API/worker integration as separate work.
+3. Treat additional server profiles and MCP over the API/worker as separate
+   work (the API runs the built-in local toolset only).
 
 Deadline-boundary tests now cover both early request timeouts that propagate and
 timeouts after scenario expiry that produce `WALL_TIME_LIMIT`, without appending
 a fabricated tool result.
 
 The current integration supports MCP-backed suite execution and CLI artifacts;
-API and worker runtime integration are not included.
+the MCP runtime is not available through the API and worker.

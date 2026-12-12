@@ -767,3 +767,216 @@ def test_api_and_worker_never_import_mcp():
         timeout=120,
     )
     assert result.returncode == 0, result.stderr
+
+
+# --- read API: detail and trace ------------------------------------------------
+
+
+def assert_no_location(text: str, context) -> None:
+    assert "upload://" not in text
+    assert "127.0.0.1:1234" not in text
+    for root in (context["output_root"], context["storage_root"]):
+        assert str(root) not in text
+        assert root.as_posix() not in text
+        assert json.dumps(str(root))[1:-1] not in text
+
+
+def test_completed_tool_run_detail(tool_api):
+    model_id, dataset_id = register(tool_api)
+    run_id = submit(tool_api, model_id, dataset_id).json()["id"]
+    work(tool_api)
+    run_dir = Path(tool_api["registry"].runs.get_by_id(run_id).artifact_directory)
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+
+    response = tool_api["client"].get(f"/api/v1/runs/{run_id}")
+
+    assert response.status_code == 200
+    detail = response.json()
+    assert detail["task_type"] == "tool_use"
+    assert detail["status"] == "completed"
+    assert detail["seed"] is None
+    assert detail["summary_status"] == "available"
+    assert detail["artifacts_status"] == "available"
+    assert detail["environment"]["python_version"]
+    summary = detail["summary"]
+    assert summary["case_count"] == 5
+    assert summary["synthetic"] is True
+    assert summary["artifact_run_id"] == run_dir.name
+    assert summary["tool_use_when_required"]["denominator"] == 3
+    assert summary["tool_abstention_when_not_needed"]["denominator"] == 2
+    assert {item["reason"] for item in summary["stop_reason_counts"]} >= {
+        "final_response"
+    }
+    for item in summary["trajectory_error_counts"].values():
+        assert item["denominator"] == 5
+    # The demo provider reports no usage: sums stay null, never zero.
+    assert summary["token_usage"]["input_tokens"] == {
+        "observed_sum": None,
+        "measured_turn_count": 0,
+        "total_turn_count": manifest_turns(tool_api, run_id),
+    }
+    assert "score" not in json.dumps(summary)
+    assert detail["config"] == {
+        "schema_version": 1,
+        "suite": None,
+        "provider": "synthetic",
+        "model": None,
+        "max_wall_time_seconds": 60.0,
+        "runtime": "local",
+        "redacted_fields": [
+            "suite_path",
+            "output_dir",
+            "model.base_url",
+            "model.credential_env_var",
+        ],
+    }
+    assert detail["identity"] == {
+        "run_fingerprint": manifest["run_fingerprint"],
+        "suite_hash": manifest["suite_hash"],
+        "tool_catalog_hash": manifest["tool_catalog_hash"],
+        "config_hash": manifest["config_hash"],
+        "evaluator_version": "tool-trajectory-v1",
+        "runtime_version": "local-tool-v1",
+        "artifact_schema_version": 3,
+        "runtime_metadata_hash": None,
+        "suite": "example-tools-v2",
+        "runtime_type": "local",
+        "synthetic": True,
+        "manifest_status": "completed",
+        "trace_status": "complete",
+        "artifact_run_id": run_dir.name,
+    }
+    assert_no_location(response.text, tool_api)
+
+
+def manifest_turns(context, run_id: int) -> int:
+    return sum(row.provider_turn_count for row in context["registry"].tool_cases.list_by_run_id(run_id))
+
+
+def test_openai_compatible_detail_hides_the_endpoint_url(tool_api, monkeypatch):
+    class Transport:
+        def post_json(self, url, payload, timeout_seconds, headers=None):
+            return {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "done"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 7, "completion_tokens": 2},
+            }
+
+    real_provider = run_service.OpenAICompatibleProvider
+    monkeypatch.setattr(
+        run_service,
+        "OpenAICompatibleProvider",
+        lambda model: real_provider(model, transport=Transport()),
+    )
+    model_id, dataset_id = register(tool_api, provider_type="openai_compatible")
+    run_id = submit(tool_api, model_id, dataset_id).json()["id"]
+    work(tool_api)
+
+    response = tool_api["client"].get(f"/api/v1/runs/{run_id}")
+
+    detail = response.json()
+    assert detail["summary"]["synthetic"] is False
+    assert detail["summary"]["token_usage"]["input_tokens"]["observed_sum"] == 35
+    model = detail["config"]["model"]
+    assert model["endpoint_alias"] == "openai_compatible-endpoint"
+    assert model["model_id"] == "test-model"
+    assert model["temperature"] == 0
+    assert model["max_output_tokens"] == 512
+    assert model["timeout_seconds"] == 30
+    assert "base_url" not in model
+    assert "credential_env_var" not in model
+    assert_no_location(response.text, tool_api)
+
+
+def test_failed_tool_run_detail_has_no_summary_but_keeps_rows(tool_api):
+    def failing_executor(config, *, suite=None, on_case_recorded=None, on_run_started=None):
+        def record(row):
+            on_case_recorded(row)
+            if row["case_id"] == FIXTURE_ORDER[2]:
+                raise RuntimeError("stop")
+
+        return execute_tool_benchmark(
+            config, suite=suite, on_case_recorded=record, on_run_started=on_run_started
+        )
+
+    model_id, dataset_id = register(tool_api)
+    run_id = submit(tool_api, model_id, dataset_id).json()["id"]
+    work(tool_api, tool_executor=failing_executor)
+    client = tool_api["client"]
+
+    detail = client.get(f"/api/v1/runs/{run_id}").json()
+    assert detail["status"] == "failed"
+    assert detail["summary_status"] == "absent"
+    assert detail["summary"] is None
+    assert detail["error_type"] == "RuntimeError"
+    assert detail["artifacts_status"] == "available"
+    assert detail["identity"]["manifest_status"] == "failed"
+    assert detail["config"]["runtime"] == "local"
+    rows = client.get(f"/api/v1/tool-runs/{run_id}/results").json()
+    assert [row["case_id"] for row in rows] == FIXTURE_ORDER[:3]
+    trace = client.get(f"/api/v1/runs/{run_id}/trace").json()
+    assert trace["task_type"] == "tool_use"
+    assert {event["sample_id"] for event in trace["events"]} <= set(FIXTURE_ORDER[:4])
+
+
+def test_tool_run_trace_is_served_without_text(tool_api):
+    model_id, dataset_id = register(tool_api)
+    run_id = submit(tool_api, model_id, dataset_id).json()["id"]
+    work(tool_api)
+    client = tool_api["client"]
+
+    response = client.get(f"/api/v1/runs/{run_id}/trace")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["task_type"] == "tool_use"
+    assert body["schema_version"] == 2
+    events = body["events"]
+    assert body["total"] == len(events) > 0
+    assert [event["sequence"] for event in events] == sorted(
+        event["sequence"] for event in events
+    )
+    kinds = {event["event_type"] for event in events}
+    assert kinds == {
+        "scenario_started",
+        "model_request",
+        "model_response",
+        "tool_call",
+        "tool_result",
+        "final_answer",
+        "task_evaluation",
+        "scenario_completed",
+    }
+    assert all(
+        event["data"] == {} for event in events if event["event_type"] == "final_answer"
+    )
+    for case in suite_payload()["cases"]:
+        assert case["user_text"] not in response.text
+    assert "arguments\"" not in response.text
+    assert_no_location(response.text, tool_api)
+
+    filtered = client.get(
+        f"/api/v1/runs/{run_id}/trace",
+        params={"sample_id": "two-step", "limit": 2, "offset": 1},
+    ).json()
+    assert {event["sample_id"] for event in filtered["events"]} == {"two-step"}
+    assert len(filtered["events"]) == 2
+    assert filtered["total"] > 2
+
+
+def test_queued_tool_run_detail_has_no_artifacts(tool_api):
+    model_id, dataset_id = register(tool_api)
+    run_id = submit(tool_api, model_id, dataset_id).json()["id"]
+
+    detail = tool_api["client"].get(f"/api/v1/runs/{run_id}").json()
+
+    assert detail["status"] == "queued"
+    assert detail["summary_status"] == "absent"
+    assert detail["artifacts_status"] == "absent"
+    assert detail["identity"] is None
+    assert detail["config"]["suite"] is None
+    assert tool_api["client"].get(f"/api/v1/runs/{run_id}/trace").status_code == 404

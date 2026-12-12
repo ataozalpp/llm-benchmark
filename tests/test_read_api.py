@@ -868,6 +868,7 @@ def test_run_detail_schema_is_a_strict_discriminated_union() -> None:
         "mapping": {
             "multiple_choice": "#/components/schemas/McqRunDetail",
             "rag": "#/components/schemas/RagRunDetail",
+            "tool_use": "#/components/schemas/ToolRunDetail",
         },
     }
     schemas = document["components"]["schemas"]
@@ -885,6 +886,14 @@ def test_run_detail_schema_is_a_strict_discriminated_union() -> None:
         "RagSafeConfig",
         "SafeModelConfig",
         "SafeDatasetConfig",
+        "ToolRunDetail",
+        "ToolRunSummary",
+        "ToolSafeConfig",
+        "ToolRunIdentity",
+        "ToolTokenUsage",
+        "ToolTokenTotal",
+        "ToolStopReasonCount",
+        "ToolTrajectoryErrorCount",
     ):
         assert schemas[name]["additionalProperties"] is False, name
     rag_summary_schema = schemas["RagRunSummary"]
@@ -1449,6 +1458,12 @@ API_TRACE_PAYLOADS = {
     trace_schemas.McqScenarioCompletedData: trace.McqScenarioCompleted,
     trace_schemas.ScenarioCompletedData: trace.ScenarioCompleted,
     trace_schemas.TraceErrorData: trace.TraceError,
+    trace_schemas.ToolModelRequestData: trace.ToolModelRequest,
+    trace_schemas.ToolModelResponseData: trace.ToolModelResponse,
+    trace_schemas.ToolCallData: trace.ToolCall,
+    trace_schemas.ToolResultData: trace.ToolResult,
+    trace_schemas.ToolFinalAnswerData: trace.ToolFinalAnswer,
+    trace_schemas.ToolEvaluationData: trace.ToolEvaluation,
 }
 JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean"}
 
@@ -1459,8 +1474,9 @@ JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean"}
 def test_trace_payload_models_match_trace_payload_fields(api_model) -> None:
     payload = API_TRACE_PAYLOADS[api_model]
     hints = trace._payload_field_kinds(payload)
-    properties = api_model.model_json_schema()["properties"]
-    required = api_model.model_json_schema()["required"]
+    # A payload without fields (ToolFinalAnswer) has no properties or required.
+    properties = api_model.model_json_schema().get("properties", {})
+    required = api_model.model_json_schema().get("required", [])
 
     assert tuple(api_model.model_fields) == trace.payload_fields(payload)
     assert set(required) == set(api_model.model_fields)
@@ -1477,6 +1493,7 @@ def test_trace_payload_models_match_trace_payload_fields(api_model) -> None:
     [
         (trace.TraceFamily.MCQ, trace_schemas.McqTraceEvent),
         (trace.TraceFamily.RAG, trace_schemas.RagTraceEvent),
+        (trace.TraceFamily.TOOL, trace_schemas.ToolTraceEvent),
     ],
 )
 def test_trace_event_unions_cover_exactly_the_family_payloads(family, union) -> None:
@@ -1501,11 +1518,9 @@ def test_trace_event_unions_cover_exactly_the_family_payloads(family, union) -> 
     assert envelope == set(trace.TRACE_EVENT_FIELDS)
 
 
-def test_every_payload_class_is_mirrored_or_tool_only() -> None:
-    mirrored = set(API_TRACE_PAYLOADS.values())
-    for payload in trace.all_payload_types():
-        if payload not in mirrored:
-            assert payload.families == frozenset({trace.TraceFamily.TOOL})
+def test_every_payload_class_is_mirrored() -> None:
+    assert set(API_TRACE_PAYLOADS.values()) == set(trace.all_payload_types())
+    assert len(API_TRACE_PAYLOADS) == len(trace.all_payload_types())
 
 
 def test_trace_schema_is_a_strict_discriminated_union_in_openapi() -> None:
@@ -1516,9 +1531,9 @@ def test_trace_schema_is_a_strict_discriminated_union_in_openapi() -> None:
     components = schema["components"]["schemas"]
 
     assert ok["discriminator"]["propertyName"] == "task_type"
-    assert set(ok["discriminator"]["mapping"]) == {"multiple_choice", "rag"}
+    assert set(ok["discriminator"]["mapping"]) == {"multiple_choice", "rag", "tool_use"}
     assert conflict == {"$ref": "#/components/schemas/TraceConflictBody"}
-    for name in ("McqRunTrace", "RagRunTrace"):
+    for name in ("McqRunTrace", "RagRunTrace", "ToolRunTrace"):
         events = components[name]["properties"]["events"]["items"]
         assert events["discriminator"]["propertyName"] == "event_type"
     trace_names = {
@@ -1526,7 +1541,9 @@ def test_trace_schema_is_a_strict_discriminated_union_in_openapi() -> None:
         for name in components
         if name.endswith(("Event", "Data", "RunTrace")) or name == "TraceConflictBody"
     }
-    assert len(trace_names) == 13 + 13 + 2 + 1
+    # 19 payloads + 20 events (scenario_started and error are shared) + 3 run
+    # traces + the conflict body.
+    assert len(trace_names) == 19 + 20 + 3 + 1
     for name in trace_names:
         assert components[name]["additionalProperties"] is False
     for name in ("McqRunDetail", "RagRunDetail", "RunEnvironment", "McqRunIdentity",
@@ -1664,6 +1681,8 @@ READ_OPERATIONS = [
     ("/api/v1/runs/{run_id}/trace", "get"),
     ("/api/v1/runs", "post"),
     ("/api/v1/rag-runs", "post"),
+    ("/api/v1/tool-runs", "post"),
+    ("/api/v1/tool-runs/{run_id}/results", "get"),
 ]
 
 

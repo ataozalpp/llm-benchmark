@@ -26,13 +26,14 @@ boundaries. Existing CLI and demo commands are unchanged.
   checks and integration tests. The server uses a separate Python environment;
   see [MCP setup and validation](docs/mcp.md). MCP is connected to the tool suite
   and `tool-run`, with discovered-catalog provenance and completion after session
-  closure. API and worker integration remain outside this path.
+  closure. MCP stays CLI-only; the API rejects it.
 
 - Local and calculator MCP tool suites have a separate `tool-run` CLI, versioned manifests,
   incremental metadata-only traces and case results, and explicit conditional
   versus all-case final accuracy. Scenario wall-time budgets are cooperative;
   OpenAI-compatible transport timeouts are clamped to the remaining budget.
-  This path does not use the MCQ API/worker. Trajectory evaluation
+  Built-in tool suites also run through the API and worker (see
+  [Tool-use runs through the API](#tool-use-runs-through-the-api)). Trajectory evaluation
   (`tool-trajectory-v1`) adds no-tool cases, multiple accepted trajectories, and
   a single-label error taxonomy with explicit denominators; `example-tools-v2`
   exercises them.
@@ -708,6 +709,31 @@ docker compose run --rm --no-deps -e HF_HUB_OFFLINE=0 -e TRANSFORMERS_OFFLINE=0 
 ```
 
 See [RAG](docs/rag.md#api-and-worker-runs).
+
+## Tool-use runs through the API
+
+Upload a `tool_suite_json_v1` suite (for example
+`data/fixtures/tool/example_tools_v2.json`; the CLI reads the same format
+through `suite_path`) and submit a run with the built-in local toolset:
+
+```text
+POST /api/v1/datasets/upload        file_format=tool_json
+POST /api/v1/tool-runs              {"experiment_name", "model_id", "dataset_id",
+                                     "max_wall_time_seconds"?, "runtime"?}
+GET  /api/v1/runs/{run_id}          status, task_type, summary, config, identity
+GET  /api/v1/runs/{run_id}/trace
+GET  /api/v1/tool-runs/{run_id}/results
+```
+
+A mock endpoint selects the scripted demo provider (pipeline validation only,
+scripted for the example suites); an OpenAI-compatible endpoint uses the
+registered model with temperature 0 (`max_output_tokens` 512 and
+`timeout_seconds` 30 when absent from the model's defaults). `runtime:
+"mcp_stdio"` is rejected with 422 `mcp_runtime_unsupported`. Preflight limits
+are 100 cases, a 120 s wall-time budget, and 8 provider turns and 8 tool calls
+per case. Case rows are stored as the suite runs, so a failed run keeps the
+rows recorded before the failure. See
+[Tool-use API runs](docs/architecture.md#tool-use-api-runs).
 
 ## Security boundaries and limitations
 

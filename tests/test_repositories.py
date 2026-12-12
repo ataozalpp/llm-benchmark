@@ -17,7 +17,11 @@ from llm_benchmark.db.errors import (
     UniquenessConflictError,
 )
 from llm_benchmark.db.models import ProviderEndpoint, RunStatus, TaskType
-from llm_benchmark.db.records import RagCaseResultCreate, SampleResultCreate
+from llm_benchmark.db.records import (
+    RagCaseResultCreate,
+    SampleResultCreate,
+    ToolCaseResultCreate,
+)
 from llm_benchmark.db.repositories import (
     BenchmarkRunRepository,
     DatasetRepository,
@@ -25,6 +29,7 @@ from llm_benchmark.db.repositories import (
     ProviderEndpointRepository,
     RagCaseResultRepository,
     SampleResultRepository,
+    ToolCaseResultRepository,
 )
 
 
@@ -44,6 +49,7 @@ def repositories(tmp_path: Path) -> dict[str, Any]:
         "runs": BenchmarkRunRepository(session_factory),
         "samples": SampleResultRepository(session_factory),
         "rag_cases": RagCaseResultRepository(session_factory),
+        "tool_cases": ToolCaseResultRepository(session_factory),
     }
 
 
@@ -646,4 +652,162 @@ def test_multiple_choice_runs_require_a_seed(repositories: dict[str, Any]) -> No
             seed=None,
             sample_count=1,
             artifact_directory="outputs",
+        )
+
+
+def create_tool_run(repositories: dict[str, Any], suffix: str = "-tool") -> Any:
+    _, model, _ = create_dependencies(repositories, suffix)
+    dataset = repositories["datasets"].create(
+        name=f"tool-suite{suffix}",
+        source_type="uploaded",
+        source_uri=f"upload://sha256/{'e' * 64}.json",
+        revision=None,
+        split="test",
+        task_type="tool_use",
+        adapter_type="tool_suite_json_v1",
+        license=None,
+        checksum=f"sha256:{'e' * 64}",
+    )
+    return repositories["runs"].create_queued(
+        experiment_name="tool",
+        model_id=model.id,
+        dataset_id=dataset.id,
+        resolved_config={"schema_version": 1},
+        config_hash="f" * 64,
+        seed=None,
+        sample_count=3,
+        artifact_directory="outputs/api/tool",
+        task_type="tool_use",
+    )
+
+
+def tool_case(case_id: str, **changes: Any) -> ToolCaseResultCreate:
+    values: dict[str, Any] = {
+        "case_id": case_id,
+        "tool_necessity": "required",
+        "stop_reason": "final_response",
+        "completed": True,
+        "tool_sequence_match": True,
+        "arguments_match": True,
+        "final_answer_match": True,
+        "matched_trajectory_index": 0,
+        "accepted_trajectory_count": 1,
+        "trajectory_error": None,
+        "requested_tool_call_count": 1,
+        "executed_tool_call_count": 1,
+        "successful_tool_call_count": 1,
+        "provider_turn_count": 2,
+        "provider_outcomes": [
+            {
+                "status": "succeeded",
+                "error_code": None,
+                "normalization_error_code": None,
+                "loop_latency_ms": 1.25,
+            },
+            {
+                "status": "succeeded",
+                "error_code": None,
+                "normalization_error_code": None,
+                "loop_latency_ms": None,
+            },
+        ],
+        "tool_outcomes": [
+            {
+                "call_id": "c1",
+                "tool_name": "calculator",
+                "status": "succeeded",
+                "error_code": None,
+                "loop_latency_ms": 0.5,
+            }
+        ],
+        "provider_telemetry": [None, {"input_tokens": 3, "output_tokens": None}],
+    }
+    values.update(changes)
+    return ToolCaseResultCreate(**values)
+
+
+def test_tool_run_has_no_seed_and_persists_cases_one_at_a_time(
+    repositories: dict[str, Any],
+) -> None:
+    run = create_tool_run(repositories)
+    assert run.task_type is TaskType.TOOL_USE
+    assert run.seed is None
+
+    first = repositories["tool_cases"].add(run.id, tool_case("z-first"))
+    second = repositories["tool_cases"].add(
+        run.id,
+        tool_case(
+            "a-second",
+            stop_reason="provider_failed",
+            completed=False,
+            tool_sequence_match=False,
+            arguments_match=None,
+            final_answer_match=None,
+            matched_trajectory_index=None,
+            trajectory_error="missing_tool_call",
+            requested_tool_call_count=0,
+            executed_tool_call_count=0,
+            successful_tool_call_count=0,
+            provider_turn_count=1,
+            provider_outcomes=[],
+            tool_outcomes=[],
+            provider_telemetry=[None],
+        ),
+    )
+    third = repositories["tool_cases"].add(run.id, tool_case("m-third"))
+
+    listed = repositories["tool_cases"].list_by_run_id(run.id)
+    # Insertion (execution) order, not case_id order.
+    assert [item.case_id for item in listed] == ["z-first", "a-second", "m-third"]
+    assert listed == [first, second, third]
+    assert listed[0].provider_outcomes[1]["loop_latency_ms"] is None
+    assert listed[0].provider_telemetry == [
+        None,
+        {"input_tokens": 3, "output_tokens": None},
+    ]
+    assert listed[1].arguments_match is None
+    assert listed[1].final_answer_match is None
+    assert listed[1].trajectory_error == "missing_tool_call"
+
+
+def test_tool_case_results_are_unique_per_run(repositories: dict[str, Any]) -> None:
+    run = create_tool_run(repositories)
+    repositories["tool_cases"].add(run.id, tool_case("c1"))
+    with pytest.raises(UniquenessConflictError):
+        repositories["tool_cases"].add(run.id, tool_case("c1"))
+    assert [item.case_id for item in repositories["tool_cases"].list_by_run_id(run.id)] == [
+        "c1"
+    ]
+
+
+def test_tool_case_results_require_a_tool_run(repositories: dict[str, Any]) -> None:
+    run = create_rag_run(repositories)
+    with pytest.raises(ValueError, match="tool-use run"):
+        repositories["tool_cases"].add(run.id, tool_case("c1"))
+    with pytest.raises(RecordNotFoundError):
+        repositories["tool_cases"].add(999_999, tool_case("c1"))
+    with pytest.raises(RecordNotFoundError):
+        repositories["tool_cases"].list_by_run_id(999_999)
+
+
+def test_tool_case_result_create_is_strict() -> None:
+    with pytest.raises(ValidationError):
+        tool_case("c1", unknown=True)
+    with pytest.raises(ValidationError):
+        ToolCaseResultCreate(case_id="c1")
+
+
+def test_tool_run_task_type_must_match_dataset(repositories: dict[str, Any]) -> None:
+    run = create_rag_run(repositories)
+    with pytest.raises(ValueError, match="does not match"):
+        repositories["runs"].create_queued(
+            experiment_name="mismatch",
+            model_id=run.model_id,
+            dataset_id=run.dataset_id,
+            resolved_config={},
+            config_hash="d" * 64,
+            seed=None,
+            sample_count=1,
+            artifact_directory="outputs",
+            task_type="tool_use",
         )

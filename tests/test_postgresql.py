@@ -16,7 +16,11 @@ from sqlalchemy.exc import IntegrityError
 from llm_benchmark.api import create_app
 from llm_benchmark.db import DATABASE_URL_ENV, create_db_engine
 from llm_benchmark.db.errors import UniquenessConflictError
-from llm_benchmark.db.records import RagCaseResultCreate, SampleResultCreate
+from llm_benchmark.db.records import (
+    RagCaseResultCreate,
+    SampleResultCreate,
+    ToolCaseResultCreate,
+)
 from llm_benchmark.db.registry import create_registry_repositories
 from llm_benchmark.worker import create_worker
 
@@ -28,9 +32,11 @@ EXPECTED_TABLES = {
     "benchmark_runs",
     "sample_results",
     "rag_case_results",
+    "tool_case_results",
 }
-EXPECTED_REVISION = "20261209_0003"
+EXPECTED_REVISION = "20261212_0004"
 APPLICATION_TABLES_IN_DELETE_ORDER = (
+    "tool_case_results",
     "rag_case_results",
     "sample_results",
     "benchmark_runs",
@@ -280,6 +286,205 @@ def test_postgresql_rag_case_scenario_type_round_trip(
     listed = registry.rag_cases.list_by_run_id(run.id)
     assert listed == stored
     assert [item.scenario_type for item in listed] == ["multi_hop", None]
+
+
+def _registered_runs(registry, suffix: str) -> dict[str, object]:
+    """One queued run per task type, each with its own dataset."""
+    endpoint = registry.endpoints.create(
+        name=f"endpoint-{suffix}", provider_type="mock", base_url="mock://provider"
+    )
+    model = registry.models.create(
+        name="PostgreSQL Mock",
+        model_identifier=f"mock-{suffix}",
+        endpoint_id=endpoint.id,
+        reasoning_policy="unsupported",
+    )
+    runs = {}
+    for task_type, adapter in (
+        ("multiple_choice", "local_jsonl"),
+        ("rag", "rag_suite_json_v1"),
+        ("tool_use", "tool_suite_json_v1"),
+    ):
+        dataset = registry.datasets.create(
+            name=f"{task_type}-{suffix}",
+            source_type="local",
+            source_uri=f"fixture://{task_type}-{suffix}",
+            revision=None,
+            split="test",
+            task_type=task_type,
+            adapter_type=adapter,
+            metadata={},
+        )
+        runs[task_type] = registry.runs.create_queued(
+            experiment_name=task_type,
+            model_id=model.id,
+            dataset_id=dataset.id,
+            resolved_config={"schema_version": 1},
+            config_hash="c" * 64,
+            seed=42 if task_type == "multiple_choice" else None,
+            sample_count=1,
+            artifact_directory=f"outputs/api/{task_type}",
+            task_type=task_type,
+        )
+    return runs
+
+
+def _tool_case(case_id: str, **changes) -> ToolCaseResultCreate:
+    values = {
+        "case_id": case_id,
+        "tool_necessity": "required",
+        "stop_reason": "final_response",
+        "completed": True,
+        "tool_sequence_match": True,
+        "arguments_match": True,
+        "final_answer_match": False,
+        "matched_trajectory_index": 1,
+        "accepted_trajectory_count": 2,
+        "trajectory_error": None,
+        "requested_tool_call_count": 1,
+        "executed_tool_call_count": 1,
+        "successful_tool_call_count": 1,
+        "provider_turn_count": 2,
+        "provider_outcomes": [
+            {
+                "status": "succeeded",
+                "error_code": None,
+                "normalization_error_code": None,
+                "loop_latency_ms": None,
+            }
+        ],
+        "tool_outcomes": [],
+        "provider_telemetry": [None, {"input_tokens": 4}],
+    }
+    values.update(changes)
+    return ToolCaseResultCreate(**values)
+
+
+@pytest.mark.postgres
+def test_postgresql_task_type_check_accepts_tool_use_only_as_new_value(
+    postgres_database_url: str,
+) -> None:
+    engine = create_db_engine(postgres_database_url)
+    try:
+        checks = {
+            item["name"]: item["sqltext"]
+            for item in inspect(engine).get_check_constraints("benchmark_runs")
+        }
+        # A CHECK constraint on VARCHAR, not a native enum type.
+        assert "tool_use" in checks["ck_benchmark_runs_task_type"]
+        with engine.connect() as connection:
+            assert (
+                connection.scalar(
+                    text("SELECT COUNT(*) FROM pg_type WHERE typname = 'task_type'")
+                )
+                == 0
+            )
+    finally:
+        engine.dispose()
+
+    registry = create_registry_repositories(postgres_database_url)
+    runs = _registered_runs(registry, uuid4().hex)
+    assert runs["tool_use"].task_type.value == "tool_use"
+
+    engine = create_db_engine(postgres_database_url)
+    try:
+        with engine.connect() as connection:
+            with pytest.raises(IntegrityError):
+                connection.execute(
+                    text("UPDATE benchmark_runs SET task_type = 'bogus' WHERE id = :id"),
+                    {"id": runs["tool_use"].id},
+                )
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.postgres
+def test_postgresql_tool_case_results_round_trip(postgres_database_url: str) -> None:
+    registry = create_registry_repositories(postgres_database_url)
+    run = _registered_runs(registry, uuid4().hex)["tool_use"]
+
+    first = registry.tool_cases.add(run.id, _tool_case("z-case"))
+    second = registry.tool_cases.add(
+        run.id,
+        _tool_case(
+            "a-case",
+            stop_reason="provider_failed",
+            completed=False,
+            tool_sequence_match=False,
+            arguments_match=None,
+            final_answer_match=None,
+            matched_trajectory_index=None,
+            trajectory_error="missing_tool_call",
+            requested_tool_call_count=0,
+            executed_tool_call_count=0,
+            successful_tool_call_count=0,
+            provider_turn_count=1,
+            provider_telemetry=[None],
+        ),
+    )
+    listed = registry.tool_cases.list_by_run_id(run.id)
+    assert listed == [first, second]
+    assert listed[0].provider_outcomes[0]["loop_latency_ms"] is None
+    assert listed[0].provider_telemetry == [None, {"input_tokens": 4}]
+    assert listed[1].arguments_match is None
+    with pytest.raises(UniquenessConflictError):
+        registry.tool_cases.add(run.id, _tool_case("z-case"))
+
+
+@pytest.mark.postgres
+def test_postgresql_tool_use_downgrade_and_reupgrade(
+    postgres_database_url: str,
+) -> None:
+    registry = create_registry_repositories(postgres_database_url)
+    runs = _registered_runs(registry, uuid4().hex)
+    registry.tool_cases.add(runs["tool_use"].id, _tool_case("c1"))
+    registry.rag_cases.add_many(
+        runs["rag"].id,
+        [
+            RagCaseResultCreate(
+                query_id="q1",
+                answerable=True,
+                scenario_type="single_hop",
+                status="completed",
+                retrieved_chunk_ids=["a"],
+                context_chunk_ids=["a"],
+            )
+        ],
+    )
+    config = _alembic_config(postgres_database_url)
+    try:
+        command.downgrade(config, "20261209_0003")
+        assert "tool_case_results" not in _table_names(postgres_database_url)
+        engine = create_db_engine(postgres_database_url)
+        try:
+            with engine.connect() as connection:
+                assert sorted(
+                    connection.execute(
+                        text("SELECT task_type FROM benchmark_runs")
+                    ).scalars()
+                ) == ["multiple_choice", "rag"]
+                assert (
+                    connection.scalar(text("SELECT COUNT(*) FROM rag_case_results"))
+                    == 1
+                )
+                with pytest.raises(IntegrityError):
+                    connection.execute(
+                        text(
+                            "UPDATE benchmark_runs SET task_type = 'tool_use' "
+                            "WHERE id = :id"
+                        ),
+                        {"id": runs["rag"].id},
+                    )
+        finally:
+            engine.dispose()
+
+        command.upgrade(config, "head")
+        registry = create_registry_repositories(postgres_database_url)
+        assert registry.rag_cases.list_by_run_id(runs["rag"].id)[0].query_id == "q1"
+        rerun = _registered_runs(registry, uuid4().hex)["tool_use"]
+        assert registry.tool_cases.add(rerun.id, _tool_case("c1")).case_id == "c1"
+    finally:
+        command.upgrade(config, "head")
 
 
 def _sample(sample_id: str, *, ttft_ms: float | None = None) -> SampleResultCreate:

@@ -274,11 +274,14 @@ evaluation UI. Each item is a candidate for a later branch.
 
 Left out of `feature/api-tool-use` to keep it small:
 
-- **Final-answer text persistence.** Tool case rows and traces do not keep the
-  model's final text, so the UI case detail cannot show it. Adding it bumps
-  `TOOL_RESULT_ROW_SCHEMA_VERSION` and `TOOL_ARTIFACT_SCHEMA_VERSION` (new
-  run fingerprints); it fits a separate small PR before `v1.0.0` if the case
-  detail needs it.
+- **Argument and final-text recording.** Tool case rows and traces keep
+  neither the argument values of the model's tool calls nor its final answer
+  text (only names, statuses, match flags and counts), so the UI case detail
+  cannot show what a real model actually called or answered. Recording both
+  bumps `TOOL_RESULT_ROW_SCHEMA_VERSION` and `TOOL_ARTIFACT_SCHEMA_VERSION`
+  (new run fingerprints) and needs the same redaction review as other stored
+  model output; it fits one separate small PR before `v1.0.0` and matters most
+  for real-model tool runs.
 - **Results filters** (`stop_reason`, `trajectory_error`) on
   `GET /tool-runs/{id}/results`; with at most 100 cases the client can filter.
 - **Summary-level `loop_latency_ms` aggregate** (also listed below).

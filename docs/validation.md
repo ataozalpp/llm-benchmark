@@ -42,6 +42,66 @@ and the worker, with the built-in local toolset only (see
   provider is scripted for the example suites and is not a model-quality
   claim. No real-model requests were made for this step.
 
+### Docker Compose migration and smoke (2026-12-12)
+
+Run on the maintainer's populated Compose database after a verified backup.
+
+- Backup (maintainer): `alembic_version` `20261209_0003`; `pg_dump -Fc`
+  inside the `postgres` container, copied to the host (37451 bytes);
+  `pg_restore -l` read it (custom format, 69 TOC entries) and listed
+  `TABLE DATA` for all seven tables. Counts before: `multiple_choice`
+  completed 6, `rag` completed 5, `rag_case_results` 37, `sample_results` 8.
+- Built with `LLM_BENCHMARK_GIT_REVISION=b99b4666…` from a clean tree;
+  `docker compose up -d`. `migrate` exited 0 and logged
+  `Running upgrade 20261209_0003 -> 20261212_0004, Add the tool_use run task
+  type and tool case results.` `alembic_version` is `20261212_0004`, and the
+  CHECK constraint lists `multiple_choice`, `rag`, `tool_use`.
+- Counts after the migration equal the counts before (6 / 5 / 37 / 8);
+  `tool_case_results` 0.
+- Old-run regression: `GET /api/v1/runs` listed 11 runs;
+  `GET /api/v1/runs/{id}` returned 200 for all 11 with `summary_status` and
+  `artifacts_status` `available`, a config view and an identity for each;
+  `unreadable`: 0. Traces match the
+  [read API regression](#regression-on-existing-runs) plus RAG run 11 from
+  its smoke: MCQ 5 × 404 `trace_not_found` and 1 × 409
+  `unsupported_trace_schema_version`; RAG 4 × 200 and 1 × 404.
+- Tool smoke (mock endpoint, `data/fixtures/tool/example_tools_v2.json`
+  uploaded as `tool_json`, dataset 15 with metadata `suite_id`
+  `example-tools-v2`, 5 cases, `tool_names` `calculator`, 3 required and 2
+  not needed):
+  - `runtime: "mcp_stdio"`: 422 `mcp_runtime_unsupported`, no run created.
+  - `POST /api/v1/tool-runs`: 201, run 12 `queued`, `task_type` `tool_use`,
+    `case_count` 5, `prompt_version`, `retriever` and `k` null. The worker
+    completed it.
+  - `GET /api/v1/runs/12`: `summary_status` and `artifacts_status`
+    `available`; completion 5/5, trajectory match 5/5, tool use when required
+    3/3, abstention when not needed 2/2, `synthetic: true`; input tokens
+    `observed_sum` null over 0 of 9 measured turns (the demo provider reports
+    no usage). Config: `suite` null, `provider` `synthetic`, `runtime`
+    `local`, `max_wall_time_seconds` 60.0, the four redacted fields; the
+    registered URL and the storage key appear nowhere in the response.
+    Identity: `suite` `example-tools-v2`, evaluator `tool-trajectory-v1`,
+    `runtime_version` `local-tool-v1`, artifact schema 3, manifest
+    `completed`, trace `complete`. Environment: `git_commit` `b99b4666…`
+    (`git_commit_source: env`, `git_dirty: null`, as in every image build).
+  - `GET /api/v1/runs?task_type=tool_use`: `total` 1 (run 12).
+  - `GET /api/v1/tool-runs/12/results`: 5 rows in fixture order
+    (`calculator-multiply`, `direct-answer`, `calculator-add-commutative`,
+    `no-tool-arithmetic`, `two-step`), ids ascending, telemetry entries null.
+  - `GET /api/v1/runs/12/trace`: `tool_use`, schema 2, 46 events (5 scenario
+    starts, 9 model request/response pairs, 4 tool calls and results, 5 final
+    answer markers, evaluations and completions). With `sample_id=two-step`:
+    14 events in loop order. No case `user_text` and no `arguments` key in the
+    trace.
+  - Cross-family results routes: 409 with the right route in each direction.
+- The run's `suite_hash` (`de304d20…`) differs from a CLI run of the
+  built-in `example-tools-v2` with the default wall time (`899fa95d…`). This
+  is the known integer/float default difference (`60` versus `60.0`) listed in
+  the [roadmap](roadmap.md#after-v100), not a content difference; a CLI
+  config with an explicit `max_wall_time_seconds: 60` gives the API's hash.
+- Demo-provider results validate the pipeline only; they are not a
+  model-quality claim.
+
 ### SQLite migration cascade check (2026-12-12)
 
 Found while writing `20261212_0004`: on SQLite, Alembic batch mode rebuilds a

@@ -4,6 +4,104 @@ This document summarizes completed software and local operational validation.
 The real-model results are small diagnostic smoke runs, not statistically
 sufficient model benchmarks.
 
+## Kelpline API/worker parity (2026-12-12)
+
+`chore/kelpline-api-parity`. The five runs of the
+[Kelpline real-model baseline](#kelpline-real-model-baseline-2026-12-1011)
+were re-executed through the API and the worker, so the database holds real
+RAG runs for the results UI, and each API run was compared case by case with
+its CLI counterpart. No application code changed:
+`git diff add8051..HEAD -- src/llm_benchmark/rag src/llm_benchmark/retrieval
+src/llm_benchmark/providers.py examples/rag` is empty.
+
+Setup (user-executed, artifacts and reports inspected locally):
+
+- Local SQLite (`sqlite:///runtime/llm_benchmark.db`, `alembic upgrade head`
+  from `20260817_0001` to `20261209_0003`), `python -m llm_benchmark.api` and
+  one `python -m llm_benchmark.worker` process in separate terminals,
+  forced-offline Hugging Face variables. No Docker: LM Studio runs on the host
+  at `127.0.0.1:1234`.
+- LM Studio model as reported by the endpoint: OpenAI `/v1/models` id
+  `qwen3.5-0.8b`; native `/api/v0/models` entry: publisher `unsloth`, arch
+  `qwen35`, `gguf`, quantization `Q8_0`, loaded context length 8192 (max
+  262144). The endpoint reports no version (`server` header absent), so none
+  is recorded. This is the model of the CLI baseline; its quantization was not
+  recorded then, and an equal model ID alone does not pin weights.
+- Registrations via `scripts/seed_kelpline_api_runs.py`: endpoint `local-rag`
+  (its name becomes `endpoint_alias`, which enters `generation_config_hash`),
+  model `kelpline-local` with `default_generation_config`
+  `{temperature: 0, max_output_tokens: 256, timeout_seconds: 60}` (these three
+  are per-model on the API, not per-run), suite uploaded as
+  `kelpline-docs-scenarios-v1` (`sha256:3ed99f7f…`) with the CLI's
+  `suite_hash` `d82e3f00…` and `corpus_hash` `5561448c…`. Runs:
+  `max_context_chars` 1200, `structured_output` none, hybrid with embedding
+  profile `minilm-l6-v2` (identical to the CLI embedding block) and
+  `candidate_k` 8 / `rank_constant` 60. The served model ID is passed on the
+  command line and is not stored in the repository.
+- Comparison via `scripts/compare_rag_api_cli_parity.py`, report
+  `outputs/api/kelpline_parity_20261212T183028Z.json` (local, not committed).
+
+### Pairs
+
+API runs started 2026-12-12 18:19–18:25 UTC (manifest `started_at`). Each
+metric keeps its own denominator; values are the API run's and equal the CLI
+run's (see the Kelpline baseline table for the remaining columns).
+
+| Label | CLI run | API run (DB id / artifact) | `run_fingerprint` | Identity / case / summary / DB differences | EM | EM full context | Abstention | Completion | Input / output tokens |
+|---|---|---|---|---|---|---|---|---|---|
+| bm25-k4-v3 | `6e2a7d1a…` | 1 / `9c27a512…` | `820a7f38…` equal | 0 / 0 / 0 / 0 | 1/17 | 1/15 | 0/5 | 20/22 | 8545 / 949 |
+| hybrid-k4-v3 | `604b717c…` | 2 / `e4590d18…` | `193fef29…` equal | 0 / 0 / 0 / 0 | 2/17 | 2/15 | 0/5 | 19/22 | 8751 / 1060 |
+| bm25-k2-v3 | `b5a20dd5…` | 3 / `2af088e3…` | `58b46c67…` equal | 0 / 0 / 0 / 0 | 4/17 | 4/14 | 0/5 | 19/22 | 6988 / 890 |
+| hybrid-k2-v3 | `27cd5eef…` | 4 / `ba4fdb3e…` | `13fa4a96…` equal | 0 / 0 / 0 / 0 | 4/17 | 4/14 | 0/5 | 21/22 | 7067 / 945 |
+| bm25-k4-v1 | `51d9b60e…` | 5 / `bb623c8e…` | `fbba50ca…` equal | 0 / 0 / 0 / 0 | 5/17 | 5/15 | 0/5 | 17/22 | 7621 / 924 |
+
+What was compared, per pair (parity exit code 0, 5/5 pairs):
+
+- Identity: `run_fingerprint` and its inputs (`corpus_hash`, `suite_hash`,
+  `retriever_profile_hash` and the profile, `context_policy_version`,
+  `prompt_version`, `generation_config_hash` and the generation block,
+  `evaluation_config_hash`, `evaluator_version`), plus `suite_id`,
+  `scenario_ids` order, `k`, `max_context_chars`, `completed_case_count`,
+  `trace_status`, embedding input statistics and load policy.
+- Cases (22 per pair): status, failure code, scenario type, retrieved and
+  context chunk IDs, raw response text, finish reason, parsed answer, the full
+  evaluation, input and output tokens.
+- Summary: every recorded metric, timings excluded.
+- Database: `GET /api/v1/rag-runs/{id}/results` rows against the API run's
+  `results.jsonl`, and run detail `identity` against its manifest.
+
+Expected differences, reported and not counted: run IDs, timestamps and code
+provenance (CLI `add8051`, clean; API `aaf52df`, `git_dirty` true because a
+docs-only roadmap edit was uncommitted at run time). `embedding_runtime` was
+equal. Latency is informational only: summed generation latency was 10–27 %
+higher on the API runs (BM25 K=4 v3 57.6 s CLI / 64.4 s API, up to BM25 K=4
+v1 52.2 s / 66.5 s); a separate session and process, not a measured cause.
+
+### Idempotency and polling
+
+- A second seed invocation reused all five completed runs (`submission:
+  reused`) and sent no POST; endpoint, model and dataset records were reused.
+- The first seed invocation lost its connection while polling run 5
+  (`httpx.ReadError`, `WinError 10053`). The worker completed all five runs
+  regardless (22/22 each); only the client's polling stopped. The 5 s poll
+  interval equalled Uvicorn's default 5 s keep-alive, so the server could
+  close an idle connection just as the client reused it. Fix in the same
+  branch: GETs retry up to four attempts on `ReadError`,
+  `RemoteProtocolError` and `ConnectError` with short back-off, POSTs are
+  never retried (a lost response may already have created a run), default poll
+  interval 3 s. Results are unaffected: the comparison reads only the stored
+  runs.
+- `httpx` is only in the `dev` extra; the seed script needs it. Handled when
+  it becomes the release seed script (roadmap step 4).
+
+Interpretation boundary: one machine, one small model, one endpoint, 22
+scenarios. Parity shows that the API/worker path reproduces the CLI path for
+identical settings on this setup; it says nothing about model quality, and
+determinism of the endpoint is observed here, not guaranteed.
+
+Full forced-offline regression on this branch, without the MCP server Python
+or the PostgreSQL test URL: **4106 passed, 13 skipped**. Ruff passed.
+
 ## Read API for the results UI (2026-12-11)
 
 `feature/api-read-for-ui` (roadmap step 2, PR 1): paginated run list, typed

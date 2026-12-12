@@ -1,6 +1,7 @@
 """Local and MCP runtime preparation with shared artifact orchestration."""
 
 import asyncio
+import json
 import platform
 import time
 from collections.abc import Callable
@@ -28,6 +29,7 @@ from llm_benchmark.tool_use.suite import (
     ToolTraceObserver,
     run_tool_suite,
 )
+from llm_benchmark.tool_use.suite_file import LoadedToolSuite, load_tool_suite_file
 from llm_benchmark.trace import TraceEventType, TraceFamily, TracePayload
 from llm_benchmark.trace_storage import JsonlTraceRecorder
 
@@ -42,6 +44,9 @@ type ToolRunProviderFactory = Callable[
     [],
     ConversationProvider,
 ]
+
+# Receives each results.jsonl row after it has been written.
+type ToolCaseRecordedCallback = Callable[[dict[str, object]], None]
 
 type ToolSuiteRunner = Callable[
     [
@@ -82,22 +87,66 @@ class _ToolRunCompletion:
         self.writer.write_json("manifest.json", self.manifest)
 
 
+@dataclass(frozen=True)
+class ToolPipelineExecution:
+    """A completed local tool run: artifact directory, final manifest and summary."""
+
+    run_dir: Path
+    manifest: dict[str, object]
+    summary: dict[str, object]
+
+
+def resolve_tool_suite(config: ToolRunConfig) -> LoadedToolSuite:
+    """Return the built-in suite or load the configured suite file."""
+    if config.suite_path is not None:
+        return load_tool_suite_file(Path(config.suite_path))
+    assert config.suite is not None
+    return LoadedToolSuite(
+        suite_id=config.suite, scenarios=create_example_tool_scenarios(config.suite)
+    )
+
+
+def tool_suite_snapshot(scenarios: tuple[ToolScenario, ...]) -> list[dict[str, object]]:
+    """Suite content hashed into ``suite_hash``; mirrors the suite file fields."""
+    return [
+        {
+            "case_id": case.case_id,
+            "user_text": case.user_text,
+            "available_tools": case.available_tools,
+            "policy": asdict(case.policy),
+            "tool_necessity": case.evaluation.tool_necessity.value,
+            "accepted_trajectories": [
+                [
+                    {"name": call.tool_name, "arguments": call.arguments}
+                    for call in trajectory.calls
+                ]
+                for trajectory in case.evaluation.accepted_trajectories
+            ],
+            "expected_final_text": case.evaluation.expected_final_text,
+        }
+        for case in scenarios
+    ]
+
+
+def _with_wall_time(
+    scenarios: tuple[ToolScenario, ...], seconds: float
+) -> tuple[ToolScenario, ...]:
+    return tuple(
+        replace(case, policy=replace(case.policy, max_wall_time_seconds=seconds))
+        for case in scenarios
+    )
+
+
 def run_tool_benchmark(
     config: ToolRunConfig,
     *,
     project_root: Path | None = None,
 ) -> tuple[Path, dict[str, object]]:
-    scenarios = tuple(
-        replace(
-            case,
-            policy=replace(
-                case.policy, max_wall_time_seconds=config.max_wall_time_seconds
-            ),
-        )
-        for case in create_example_tool_scenarios(config.suite)
-    )
-
     if config.runtime == "mcp_stdio":
+        assert config.suite is not None
+        scenarios = _with_wall_time(
+            create_example_tool_scenarios(config.suite), config.max_wall_time_seconds
+        )
         return asyncio.run(
             _run_mcp_tool_benchmark(
                 config=config,
@@ -105,6 +154,29 @@ def run_tool_benchmark(
                 project_root=(Path.cwd() if project_root is None else project_root),
             )
         )
+    execution = execute_tool_benchmark(config)
+    return execution.run_dir, execution.summary
+
+
+def execute_tool_benchmark(
+    config: ToolRunConfig,
+    *,
+    suite: LoadedToolSuite | None = None,
+    on_case_recorded: ToolCaseRecordedCallback | None = None,
+    on_run_started: Callable[[Path], None] | None = None,
+) -> ToolPipelineExecution:
+    """Run a suite with the built-in local toolset.
+
+    ``suite`` overrides the configured suite source (the worker passes the
+    suite it loaded from verified storage). ``on_run_started`` receives the
+    artifact directory once the run manifest exists; ``on_case_recorded``
+    receives each results row after it has been appended. An exception from
+    either callback fails the run.
+    """
+    if config.runtime != "local":
+        raise ValueError("Only the local runtime runs through this entry point.")
+    loaded = resolve_tool_suite(config) if suite is None else suite
+    scenarios = _with_wall_time(loaded.scenarios, config.max_wall_time_seconds)
     registry = create_example_tool_registry()
     # Include exactly the exposed tools, not unrelated registry entries.
     selected = sorted({name for case in scenarios for name in case.available_tools})
@@ -133,13 +205,29 @@ def run_tool_benchmark(
             on_case_completed=on_case_completed,
         )
 
-    return _run_tool_benchmark_with_artifacts(
+    completions: list[_ToolRunCompletion] = []
+
+    def run_created(completion: _ToolRunCompletion) -> None:
+        completions.append(completion)
+        if on_run_started is not None:
+            on_run_started(completion.writer.directory)
+
+    directory, summary = _run_tool_benchmark_with_artifacts(
         config=config,
         scenarios=scenarios,
         catalog=catalog,
         runtime_type="local",
         runtime_version="local-tool-v1",
         execute_suite=execute_suite,
+        suite_name=loaded.suite_id,
+        on_case_recorded=on_case_recorded,
+        on_run_created=run_created,
+    )
+    return ToolPipelineExecution(
+        run_dir=directory,
+        manifest=completions[0].manifest,
+        # Plain JSON values (no enums or tuples), keeping declaration order.
+        summary=json.loads(json.dumps(summary, ensure_ascii=False, allow_nan=False)),
     )
 
 
@@ -154,36 +242,16 @@ def _run_tool_benchmark_with_artifacts(
     runtime_metadata: dict[str, object] | None = None,
     defer_completion: bool = False,
     on_run_created: Callable[[_ToolRunCompletion], None] | None = None,
+    suite_name: str | None = None,
+    on_case_recorded: ToolCaseRecordedCallback | None = None,
 ) -> tuple[Path, dict[str, object]]:
     """Persist suite artifacts, optionally deferring final completion.
 
     Local execution completes immediately. Async runtimes may finalize only
     after their session has closed successfully.
     """
-    suite_snapshot = [
-        {
-            "case_id": case.case_id,
-            "user_text": case.user_text,
-            "available_tools": case.available_tools,
-            "policy": asdict(case.policy),
-            "tool_necessity": case.evaluation.tool_necessity.value,
-            "accepted_trajectories": [
-                [
-                    {"name": call.tool_name, "arguments": call.arguments}
-                    for call in trajectory.calls
-                ]
-                for trajectory in case.evaluation.accepted_trajectories
-            ],
-            "expected_final_text": case.evaluation.expected_final_text,
-        }
-        for case in scenarios
-    ]
-    excluded_fields = {"output_dir"}
-
-    if config.runtime == "local":
-        excluded_fields.update({"runtime", "mcp_profile"})
-
-    config_snapshot = config.model_dump(mode="json", exclude=excluded_fields)
+    suite_snapshot = tool_suite_snapshot(scenarios)
+    config_snapshot = config.identity_snapshot()
     identity = {
         "suite_hash": fingerprint(suite_snapshot),
         "tool_catalog_hash": fingerprint(catalog),
@@ -200,7 +268,8 @@ def _run_tool_benchmark_with_artifacts(
         **identity,
         "run_id": run_id,
         "run_fingerprint": fingerprint(identity),
-        "suite": config.suite,
+        # The built-in suite name, or the suite_id of a suite file.
+        "suite": config.suite if suite_name is None else suite_name,
         "provider": config.provider,
         "runtime_type": runtime_type,
         "synthetic": config.provider == "synthetic",
@@ -254,46 +323,46 @@ def _run_tool_benchmark_with_artifacts(
             loop.provider_loop_latencies_ms, len(loop.provider_results)
         )
         tool_latencies = _aligned(loop.tool_loop_latencies_ms, len(loop.tool_results))
-        writer.append(
-            "results.jsonl",
-            {
-                "schema_version": TOOL_RESULT_ROW_SCHEMA_VERSION,
-                **asdict(evaluation),
-                "provider_turn_count": loop.provider_turn_count,
-                "provider_telemetry": telemetry,
-                "provider_outcomes": [
-                    {
-                        "status": item.status.value,
-                        "error_code": item.error_code.value
-                        if item.error_code
-                        else None,
-                        "normalization_error_code": (
-                            item.normalization_error_code.value
-                            if item.normalization_error_code
-                            else None
-                        ),
-                        "loop_latency_ms": latency,
-                    }
-                    for item, latency in zip(
-                        loop.provider_results, provider_latencies, strict=True
-                    )
-                ],
-                "tool_outcomes": [
-                    {
-                        "call_id": item.call_id,
-                        "tool_name": item.tool_name,
-                        "status": item.status.value,
-                        "error_code": item.error_code.value
-                        if item.error_code
-                        else None,
-                        "loop_latency_ms": latency,
-                    }
-                    for item, latency in zip(
-                        loop.tool_results, tool_latencies, strict=True
-                    )
-                ],
-            },
-        )
+        row = {
+            "schema_version": TOOL_RESULT_ROW_SCHEMA_VERSION,
+            **asdict(evaluation),
+            "provider_turn_count": loop.provider_turn_count,
+            "provider_telemetry": telemetry,
+            "provider_outcomes": [
+                {
+                    "status": item.status.value,
+                    "error_code": item.error_code.value
+                    if item.error_code
+                    else None,
+                    "normalization_error_code": (
+                        item.normalization_error_code.value
+                        if item.normalization_error_code
+                        else None
+                    ),
+                    "loop_latency_ms": latency,
+                }
+                for item, latency in zip(
+                    loop.provider_results, provider_latencies, strict=True
+                )
+            ],
+            "tool_outcomes": [
+                {
+                    "call_id": item.call_id,
+                    "tool_name": item.tool_name,
+                    "status": item.status.value,
+                    "error_code": item.error_code.value
+                    if item.error_code
+                    else None,
+                    "loop_latency_ms": latency,
+                }
+                for item, latency in zip(
+                    loop.tool_results, tool_latencies, strict=True
+                )
+            ],
+        }
+        writer.append("results.jsonl", row)
+        if on_case_recorded is not None:
+            on_case_recorded(row)
         completed_cases += 1
         provider_turns += loop.provider_turn_count
         for provider_result in loop.provider_results:

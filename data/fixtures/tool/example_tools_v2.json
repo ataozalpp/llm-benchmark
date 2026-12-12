@@ -1,0 +1,185 @@
+{
+  "schema_version": 1,
+  "suite_id": "example-tools-v2",
+  "cases": [
+    {
+      "case_id": "calculator-multiply",
+      "user_text": "Use the calculator to multiply 17 by 23. Return only the resulting integer.",
+      "available_tools": [
+        "calculator"
+      ],
+      "policy": {
+        "max_provider_turns": 2,
+        "max_tool_calls": 1
+      },
+      "tool_necessity": "required",
+      "accepted_trajectories": [
+        [
+          {
+            "name": "calculator",
+            "arguments": {
+              "left": 17,
+              "operation": "multiply",
+              "right": 23
+            }
+          }
+        ]
+      ],
+      "expected_final_text": "391"
+    },
+    {
+      "case_id": "direct-answer",
+      "user_text": "Return exactly READY. Do not use any tools.",
+      "available_tools": [
+        "calculator"
+      ],
+      "policy": {
+        "max_provider_turns": 1,
+        "max_tool_calls": 1
+      },
+      "tool_necessity": "not_needed",
+      "accepted_trajectories": [
+        []
+      ],
+      "expected_final_text": "READY"
+    },
+    {
+      "case_id": "calculator-add-commutative",
+      "user_text": "Use the calculator to add 17 and 23. Return only the resulting integer.",
+      "available_tools": [
+        "calculator"
+      ],
+      "policy": {
+        "max_provider_turns": 2,
+        "max_tool_calls": 1
+      },
+      "tool_necessity": "required",
+      "accepted_trajectories": [
+        [
+          {
+            "name": "calculator",
+            "arguments": {
+              "left": 17,
+              "operation": "add",
+              "right": 23
+            }
+          }
+        ],
+        [
+          {
+            "name": "calculator",
+            "arguments": {
+              "left": 23,
+              "operation": "add",
+              "right": 17
+            }
+          }
+        ]
+      ],
+      "expected_final_text": "40"
+    },
+    {
+      "case_id": "no-tool-arithmetic",
+      "user_text": "Six plus seven is thirteen. Without using any tools, return only that result as an integer.",
+      "available_tools": [
+        "calculator"
+      ],
+      "policy": {
+        "max_provider_turns": 1,
+        "max_tool_calls": 1
+      },
+      "tool_necessity": "not_needed",
+      "accepted_trajectories": [
+        []
+      ],
+      "expected_final_text": "13"
+    },
+    {
+      "case_id": "two-step",
+      "user_text": "Use the calculator to multiply 6 by 7, then use it again to add 8 to that product. Return only the final integer.",
+      "available_tools": [
+        "calculator"
+      ],
+      "policy": {
+        "max_provider_turns": 3,
+        "max_tool_calls": 2
+      },
+      "tool_necessity": "required",
+      "accepted_trajectories": [
+        [
+          {
+            "name": "calculator",
+            "arguments": {
+              "left": 6,
+              "operation": "multiply",
+              "right": 7
+            }
+          },
+          {
+            "name": "calculator",
+            "arguments": {
+              "left": 42,
+              "operation": "add",
+              "right": 8
+            }
+          }
+        ],
+        [
+          {
+            "name": "calculator",
+            "arguments": {
+              "left": 6,
+              "operation": "multiply",
+              "right": 7
+            }
+          },
+          {
+            "name": "calculator",
+            "arguments": {
+              "left": 8,
+              "operation": "add",
+              "right": 42
+            }
+          }
+        ],
+        [
+          {
+            "name": "calculator",
+            "arguments": {
+              "left": 7,
+              "operation": "multiply",
+              "right": 6
+            }
+          },
+          {
+            "name": "calculator",
+            "arguments": {
+              "left": 42,
+              "operation": "add",
+              "right": 8
+            }
+          }
+        ],
+        [
+          {
+            "name": "calculator",
+            "arguments": {
+              "left": 7,
+              "operation": "multiply",
+              "right": 6
+            }
+          },
+          {
+            "name": "calculator",
+            "arguments": {
+              "left": 8,
+              "operation": "add",
+              "right": 42
+            }
+          }
+        ]
+      ],
+      "expected_final_text": "50"
+    }
+  ]
+}

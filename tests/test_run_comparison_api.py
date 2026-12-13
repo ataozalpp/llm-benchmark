@@ -14,7 +14,8 @@ from fastapi.testclient import TestClient
 from llm_benchmark.api import create_app
 from llm_benchmark.application import _to_sample_input
 from llm_benchmark.config import load_config
-from llm_benchmark.db.records import RagCaseResultCreate
+from llm_benchmark.dataset_ingestion import TOOL_SUITE_ADAPTER_TYPE
+from llm_benchmark.db.records import RagCaseResultCreate, ToolCaseResultCreate
 from llm_benchmark.db.registry import create_registry_repositories
 from llm_benchmark.runner import execute_benchmark
 
@@ -51,9 +52,15 @@ def api(tmp_path: Path) -> dict[str, Any]:
             revision=None,
             split="test",
             task_type=task_type,
-            adapter_type="rag_json_v1" if task_type == "rag" else "local_jsonl",
+            adapter_type=adapter_type,
         ).id
-        for index, task_type in enumerate(("rag", "multiple_choice"))
+        for index, (task_type, adapter_type) in enumerate(
+            (
+                ("rag", "rag_json_v1"),
+                ("multiple_choice", "local_jsonl"),
+                ("tool_use", TOOL_SUITE_ADAPTER_TYPE),
+            )
+        )
     }
     app = create_app(registry, run_output_root=output_root)
     with TestClient(app) as client:
@@ -822,12 +829,18 @@ def test_comparison_schema_is_closed_in_openapi() -> None:
         "mapping": {
             "multiple_choice": "#/components/schemas/McqRunComparison",
             "rag": "#/components/schemas/RagRunComparison",
+            "tool_use": "#/components/schemas/ToolRunComparison",
         },
     }
     conflict = operation["responses"]["409"]["content"]["application/json"]["schema"]
     assert conflict == {"$ref": "#/components/schemas/ComparisonErrorBody"}
     components = document["components"]["schemas"]
-    for name in ("McqRunComparison", "RagRunComparison"):
+    assert set(components["ComparisonErrorBody"]["properties"]["code"]["enum"]) == {
+        "same_run",
+        "task_type_mismatch",
+        "run_not_completed",
+    }
+    for name in ("McqRunComparison", "RagRunComparison", "ToolRunComparison"):
         comparison = components[name]
         assert comparison["additionalProperties"] is False
         assert set(comparison["required"]) == set(comparison["properties"])
@@ -1018,3 +1031,426 @@ def test_mcq_sample_population_difference_lists_only_cases(api) -> None:
     assert len(cases["baseline_only_case_ids"]) == 1
     assert cases["candidate_only_case_ids"] == []
     assert cases["correct"]["status"] == "not_comparable"
+
+
+# --- Tool use -----------------------------------------------------------------
+
+TOOL_MANIFEST = {
+    "run_fingerprint": "7" * 64,
+    "suite_hash": "8" * 64,
+    "tool_catalog_hash": "9" * 64,
+    "config_hash": "a" * 64,
+    "evaluator_version": "tool-trajectory-v1",
+    "runtime_version": "local-tool-v1",
+    "artifact_schema_version": 3,
+    "runtime_metadata_hash": None,
+    "suite": "example-tools-v2",
+    "runtime_type": "local",
+    "synthetic": False,
+    "run_id": "e" * 32,
+    "status": "completed",
+    "trace_status": "complete",
+}
+TRAJECTORY_ERRORS = (
+    "missing_tool_call",
+    "unnecessary_tool_call",
+    "wrong_tool",
+    "wrong_arguments",
+    "wrong_order",
+    "extra_tool_call",
+    "incomplete_trajectory",
+)
+
+
+def tool_config(**overrides: Any) -> dict[str, Any]:
+    config = {
+        "schema_version": 1,
+        "suite": None,
+        "suite_path": SUITE_KEY,
+        "provider": "openai_compatible",
+        "model": {
+            "provider": "openai_compatible",
+            "endpoint_alias": "local-tools",
+            "model_id": "qwen-small",
+            "base_url": SECRET_URL,
+            "temperature": 0.0,
+            "max_output_tokens": 256,
+            "timeout_seconds": 60.0,
+        },
+        "max_wall_time_seconds": 60.0,
+        "output_dir": SECRET_DIR,
+        "runtime": "local",
+        "mcp_profile": None,
+    }
+    model_overrides = overrides.pop("model", {})
+    config.update(overrides)
+    config["model"].update(model_overrides)
+    return config
+
+
+def tool_case(
+    case_id: str,
+    *,
+    necessity: str = "required",
+    tools: tuple[str, ...] = ("calculator",),
+    sequence: bool = True,
+    arguments: bool | None = True,
+    final: bool | None = True,
+    error: str | None = None,
+    stop_reason: str = "final_response",
+) -> ToolCaseResultCreate:
+    completed = stop_reason == "final_response"
+    return ToolCaseResultCreate(
+        case_id=case_id,
+        tool_necessity=necessity,
+        stop_reason=stop_reason,
+        completed=completed,
+        tool_sequence_match=sequence,
+        arguments_match=arguments if sequence else None,
+        final_answer_match=final if completed else None,
+        matched_trajectory_index=0 if sequence else None,
+        accepted_trajectory_count=1,
+        trajectory_error=error,
+        requested_tool_call_count=len(tools),
+        executed_tool_call_count=len(tools),
+        successful_tool_call_count=len(tools),
+        provider_turn_count=len(tools) + 1,
+        provider_outcomes=[],
+        tool_outcomes=[
+            {"call_id": f"c{index}", "tool_name": name, "status": "success", "error_code": None}
+            for index, name in enumerate(tools)
+        ],
+        provider_telemetry=[],
+    )
+
+
+def default_tool_cases() -> list[ToolCaseResultCreate]:
+    return [
+        tool_case("t-add"),
+        tool_case("t-mul", final=False),
+        tool_case("t-none", necessity="not_needed", tools=()),
+    ]
+
+
+def tool_summary(cases: list[ToolCaseResultCreate]) -> dict[str, Any]:
+    """The stored summary these case rows produce."""
+    total = len(cases)
+    completed = [item for item in cases if item.completed]
+    sequenced = [item for item in cases if item.tool_sequence_match]
+    required = [item for item in cases if item.tool_necessity == "required"]
+    not_needed = [item for item in cases if item.tool_necessity == "not_needed"]
+    turns = sum(item.provider_turn_count for item in cases)
+    finals = sum(item.final_answer_match is True for item in cases)
+    reasons: dict[str, int] = {}
+    for item in cases:
+        reasons[item.stop_reason] = reasons.get(item.stop_reason, 0) + 1
+
+    def token(per_turn: int) -> dict[str, Any]:
+        return {
+            "observed_sum": per_turn * turns,
+            "measured_turn_count": turns,
+            "total_turn_count": turns,
+        }
+
+    return {
+        "case_count": total,
+        "completion": rate(len(completed), total),
+        "tool_sequence_match": rate(len(sequenced), total),
+        "argument_match": rate(
+            sum(item.arguments_match is True for item in sequenced), len(sequenced)
+        ),
+        "final_answer_match": rate(finals, len(completed)),
+        "trajectory_match": rate(
+            sum(item.trajectory_error is None for item in cases), total
+        ),
+        "tool_use_when_required": rate(
+            sum(item.requested_tool_call_count > 0 for item in required), len(required)
+        ),
+        "tool_abstention_when_not_needed": rate(
+            sum(item.requested_tool_call_count == 0 for item in not_needed),
+            len(not_needed),
+        ),
+        "argument_unavailable_count": total - len(sequenced),
+        "final_unavailable_count": total - len(completed),
+        "requested_call_count": sum(item.requested_tool_call_count for item in cases),
+        "executed_call_count": sum(item.executed_tool_call_count for item in cases),
+        "successful_call_count": sum(item.successful_tool_call_count for item in cases),
+        "stop_reason_counts": [
+            {"reason": name, "count": count} for name, count in sorted(reasons.items())
+        ],
+        "trajectory_error_counts": {
+            name: {
+                "count": sum(item.trajectory_error == name for item in cases),
+                "denominator": total,
+                "rate": sum(item.trajectory_error == name for item in cases) / total,
+            }
+            for name in TRAJECTORY_ERRORS
+        },
+        "all_case_final_answer_accuracy": rate(finals, total),
+        "token_usage": {
+            "input_tokens": token(100),
+            "output_tokens": token(10),
+            "total_tokens": token(110),
+        },
+        "synthetic": False,
+        "wall_time_ms": 1234.5,
+        "run_id": "e" * 32,
+    }
+
+
+def tool_run(
+    context: dict[str, Any],
+    *,
+    config: dict[str, Any] | None = None,
+    manifest: dict[str, Any] | None = None,
+    cases: list[ToolCaseResultCreate] | None = None,
+    dataset_id: int | None = None,
+) -> int:
+    context["count"] += 1
+    directory = context["output_root"] / f"run-{context['count']}"
+    directory.mkdir(parents=True)
+    write(directory / "manifest.json", {**TOOL_MANIFEST, **(manifest or {})})
+    write(directory / "environment.json", ENVIRONMENT)
+    cases = cases if cases is not None else default_tool_cases()
+    registry = context["registry"]
+    run = registry.runs.create_queued(
+        experiment_name=f"tool-{context['count']}",
+        model_id=context["model"],
+        dataset_id=dataset_id or context["datasets"]["tool_use"],
+        resolved_config=config or tool_config(),
+        config_hash="c" * 64,
+        seed=None,
+        sample_count=len(cases),
+        artifact_directory=str(directory),
+        task_type="tool_use",
+    )
+    for item in cases:
+        registry.tool_cases.add(run.id, item)
+    registry.runs.transition_status(run.id, "running")
+    registry.runs.transition_status(run.id, "completed", summary=tool_summary(cases))
+    return run.id
+
+
+def test_tool_pairs_are_compared_instead_of_unsupported(api) -> None:
+    baseline = tool_run(api)
+    candidate = tool_run(
+        api, config=tool_config(model={"temperature": 0.7}, max_wall_time_seconds=90.0)
+    )
+
+    response = api["client"].get(
+        "/api/v1/runs/compare", params={"baseline": baseline, "candidate": candidate}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "code" not in body
+    assert body["task_type"] == "tool_use"
+    assert body["comparable"] is True
+    assert body["incomparable_reasons"] == []
+    fields = {item["field"]: item["factor"] for item in body["varied_fields"]}
+    assert fields == {
+        "model.temperature": "generation",
+        "max_wall_time_seconds": "max_wall_time_seconds",
+    }
+    assert body["varied_factors"] == ["max_wall_time_seconds", "generation"]
+    assert body["multiple_factors_varied"] is True
+    assert body["environment"] == {"status": "available", "differences": []}
+    for secret in (SECRET_URL, SECRET_DIR, SUITE_KEY, "suite_path", "output_dir"):
+        assert secret not in response.text
+
+
+def test_tool_metrics_have_their_own_denominators_and_no_score(api) -> None:
+    baseline = tool_run(api)
+    candidate = tool_run(api, config=tool_config(model={"temperature": 0.7}))
+
+    body = compare(api, baseline, candidate)
+
+    metrics = body["metrics"]
+    assert metrics["case_count"] == {"baseline": 3, "candidate": 3}
+    quality = metrics["quality"]
+    assert quality["final_answer_match"]["baseline"]["denominator"] == 3
+    assert quality["tool_use_when_required"]["baseline"]["denominator"] == 2
+    assert quality["tool_abstention_when_not_needed"]["candidate"]["denominator"] == 1
+    assert {pair["delta_status"] for pair in quality.values()} == {"available"}
+    assert quality["final_answer_match"]["delta"] == 0
+    reliability = metrics["reliability"]
+    assert reliability["stop_reason_counts"] == [
+        {"name": "final_response", "baseline": 3, "candidate": 3}
+    ]
+    assert {item["name"] for item in reliability["trajectory_error_counts"]} == set(
+        TRAJECTORY_ERRORS
+    )
+    tokens = metrics["cost_and_speed"]["tokens"]
+    assert tokens["input_tokens"]["delta_status"] == "available"
+    assert tokens["input_tokens"]["delta"] == 0
+    timing = metrics["cost_and_speed"]["timing"]
+    assert timing == {
+        "informational_only": True,
+        "wall_time_ms": {"baseline": 1234.5, "candidate": 1234.5},
+    }
+    assert "score" not in json.dumps(body)
+
+
+def test_tool_case_transitions_and_divergence(api) -> None:
+    baseline = tool_run(api)
+    candidate = tool_run(
+        api,
+        cases=[
+            # Same outcome, other tools: reported, not divergent.
+            tool_case("t-add", tools=("adder",)),
+            # Final answer now matches: divergent.
+            tool_case("t-mul"),
+            # Called a tool it did not need, and the trajectory says so.
+            tool_case(
+                "t-none",
+                necessity="not_needed",
+                sequence=False,
+                error="unnecessary_tool_call",
+            ),
+        ],
+    )
+
+    cases = compare(api, baseline, candidate)["cases"]
+
+    assert cases["status"] == "available"
+    assert cases["case_count"] == 3
+    pairs = {pair["case_id"]: pair for pair in cases["pairs"]}
+    assert pairs["t-add"]["divergent"] is False
+    assert pairs["t-add"]["tool_calls_changed"] is True
+    assert pairs["t-add"]["changes"] == ["tool_calls"]
+    assert pairs["t-mul"]["divergent"] is True
+    assert pairs["t-mul"]["changes"] == ["final_answer"]
+    assert pairs["t-none"]["divergent"] is True
+    assert pairs["t-none"]["changes"] == [
+        "tool_sequence",
+        "arguments",
+        "trajectory_error",
+        "tool_use",
+        "tool_calls",
+        "call_counts",
+    ]
+    assert cases["divergent_case_count"] == 2
+    final = cases["final_answer_match"]
+    assert final["denominator"] == 3
+    assert final["both_correct"]["case_ids"] == ["t-add", "t-none"]
+    assert final["candidate_only_correct"]["case_ids"] == ["t-mul"]
+    assert final["baseline_only_correct"]["count"] == 0
+    trajectory = cases["trajectory_match"]
+    assert trajectory["baseline_only_correct"]["case_ids"] == ["t-none"]
+    assert trajectory["both_correct"]["count"] == 2
+    assert cases["status_transitions"] == []
+
+
+def test_tool_stop_reason_changes_are_status_transitions(api) -> None:
+    baseline = tool_run(api)
+    candidate = tool_run(
+        api,
+        cases=[
+            tool_case("t-add", stop_reason="max_provider_turns", error="incomplete_trajectory"),
+            tool_case("t-mul", final=False),
+            tool_case("t-none", necessity="not_needed", tools=()),
+        ],
+    )
+
+    cases = compare(api, baseline, candidate)["cases"]
+
+    assert cases["status_transitions"] == [
+        {
+            "from_status": "final_response",
+            "to_status": "max_provider_turns",
+            "case_ids": ["t-add"],
+        }
+    ]
+    pair = next(pair for pair in cases["pairs"] if pair["case_id"] == "t-add")
+    assert pair["candidate"]["completed"] is False
+    assert pair["candidate"]["final_answer_match"] is None
+    assert cases["final_answer_match"]["baseline_only_correct"]["case_ids"] == ["t-add"]
+
+
+@pytest.mark.parametrize("field", ["suite_hash", "tool_catalog_hash", "runtime_version"])
+def test_tool_identity_mismatch_is_not_comparable(api, field) -> None:
+    baseline = tool_run(api)
+    candidate = tool_run(api, manifest={field: "other"})
+
+    body = compare(api, baseline, candidate)
+
+    assert body["comparable"] is False
+    assert body["incomparable_reasons"] == [
+        {
+            "code": "identity_mismatch",
+            "field": field,
+            "baseline": TOOL_MANIFEST[field],
+            "candidate": "other",
+        }
+    ]
+    assert body["metrics"]["quality"]["trajectory_match"]["delta_status"] == "not_comparable"
+    assert body["cases"]["pairs"] is None
+    assert body["cases"]["final_answer_match"]["status"] == "not_comparable"
+
+
+def test_tool_population_and_necessity_differences_are_reasons(api) -> None:
+    baseline = tool_run(api)
+    candidate = tool_run(
+        api,
+        cases=[
+            tool_case("t-add", necessity="not_needed"),
+            tool_case("t-other"),
+        ],
+    )
+
+    body = compare(api, baseline, candidate)
+
+    assert body["comparable"] is False
+    assert [(item["code"], item["field"]) for item in body["incomparable_reasons"]] == [
+        ("case_population_mismatch", None),
+        ("reference_mismatch", "t-add"),
+    ]
+    assert body["cases"]["baseline_only_case_ids"] == ["t-mul", "t-none"]
+    assert body["cases"]["candidate_only_case_ids"] == ["t-other"]
+
+
+def test_tool_against_rag_is_a_task_type_mismatch(api) -> None:
+    body = compare(api, tool_run(api), rag_run(api), status=409)
+
+    assert body["code"] == "task_type_mismatch"
+
+
+def test_wall_time_alone_explains_a_suite_hash_difference(api) -> None:
+    baseline = tool_run(api)
+    candidate = tool_run(
+        api,
+        config=tool_config(max_wall_time_seconds=90.0),
+        manifest={"suite_hash": "other"},
+    )
+
+    body = compare(api, baseline, candidate)
+
+    assert body["comparable"] is True
+    assert body["identity_differences"] == ["suite_hash"]
+    assert [item["field"] for item in body["varied_fields"]] == ["max_wall_time_seconds"]
+
+
+def test_suite_hash_difference_with_another_suite_dataset_blocks(api) -> None:
+    other = api["registry"].datasets.create(
+        name="other-tools",
+        source_type="uploaded",
+        source_uri="upload://sha256/" + "d" * 64,
+        revision=None,
+        split="test",
+        task_type="tool_use",
+        adapter_type=TOOL_SUITE_ADAPTER_TYPE,
+    ).id
+    baseline = tool_run(api)
+    candidate = tool_run(
+        api,
+        config=tool_config(max_wall_time_seconds=90.0),
+        manifest={"suite_hash": "other"},
+        dataset_id=other,
+    )
+
+    body = compare(api, baseline, candidate)
+
+    assert body["comparable"] is False
+    assert [(item["code"], item["field"]) for item in body["incomparable_reasons"]] == [
+        ("identity_mismatch", "suite_hash")
+    ]

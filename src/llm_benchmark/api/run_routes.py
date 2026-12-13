@@ -135,9 +135,10 @@ def compare_runs(
 ) -> RunComparison:
     """Two completed runs of one task type side by side: comparability with
     reasons, varied settings, metrics with their own denominators (no
-    combined score), scenario-type breakdown and paired case outcomes. A
-    different task type or a run that is not completed answers 409; the same
-    run twice answers 422 (code ``same_run``)."""
+    combined score), a breakdown (RAG scenario type, MCQ category) and
+    paired case outcomes, for MCQ, RAG and tool-use runs. A different task
+    type or a run that is not completed answers 409; the same run twice
+    answers 422 (code ``same_run``)."""
     return build_run_comparison(
         registry, reader, baseline_id=baseline, candidate_id=candidate
     )

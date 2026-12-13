@@ -29,7 +29,6 @@ ComparisonErrorCode = Literal[
     "same_run",
     "task_type_mismatch",
     "run_not_completed",
-    "comparison_unsupported",
 ]
 
 

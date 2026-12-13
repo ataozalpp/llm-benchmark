@@ -38,7 +38,7 @@ Releases so far: `v0.2.0` (RAG evaluation through the API and worker).
 | 13 Worker reliability | Deferred | Future work (S3) |
 | 14 Security | Deferred | Future work (S3); UI is local-only: API and UI bound to `127.0.0.1`, CORS limited to the local UI origin |
 | 15 vLLM | Deferred | Future work (S3) |
-| 16 Comparison API | Planned (step 2) | MCQ service exists without a route; RAG comparison is script-only |
+| 16 Comparison API | Done (step 2) | `GET /api/v1/runs/compare` for MCQ, RAG and tool-use runs: comparability with reasons, varied fields (RAG `k`/`max_context_chars` included), separate metric pairs, breakdown, paired cases; see [Run comparison](architecture.md#run-comparison) |
 | 17 Results UI | Planned (step 3) | `feature/results-ui` |
 | 18 Release | Planned (step 4) | `release/v1.0.0` |
 
@@ -190,6 +190,15 @@ Driven by the [API gap analysis](#api-gap-analysis) below. Suggested split:
    (exit code 2, seen on the Kelpline baseline). `evaluator_version`,
    `corpus_hash`, `suite_hash`, and `context_policy_version` stay matching
    fields.
+   **Done in `feature/api-run-comparison`:** `GET /api/v1/runs/compare?baseline=&candidate=`
+   returns a `task_type`-discriminated union for MCQ, RAG and tool-use runs.
+   Precondition errors are 404 / 422 `same_run` / 409 `task_type_mismatch` /
+   409 `run_not_completed`; two completed runs of one family that cannot be
+   compared answer 200 with `comparable: false` and the reasons. `k` and
+   `max_context_chars` are varied fields; deltas only for equal denominators;
+   latency informational only; no composite score. The script keeps its
+   stricter matching. See [Run comparison](architecture.md#run-comparison)
+   and [Validation](validation.md#run-comparison-checkpoint-2026-12-14).
 
 #### Step 3 — `feature/results-ui` (phase 17)
 
@@ -217,8 +226,8 @@ Driven by the [API gap analysis](#api-gap-analysis) below. Suggested split:
 
 Snapshot of `src/llm_benchmark/api/` on 2026-12-09, against the UI screens of
 step 3. All routes are under `/api/v1`. PR 1 (`feature/api-read-for-ui`)
-closed the run list, run detail, trace timeline and CORS rows; the case-detail
-filters, tool runs and comparison rows remain.
+closed the run list, run detail, trace timeline and CORS rows; PR 2 the tool
+runs row and PR 3 the comparison row; the case-detail filters remain.
 
 ### Existing endpoints
 
@@ -240,7 +249,7 @@ filters, tool runs and comparison rows remain.
 | Case detail | No single-case route; MCQ and RAG results are separate unpaginated lists with different shapes; RAG rows lack `scenario_type` (step 1) | Add `scenario_type` to RAG results; optional `status`/`failure_code`/`scenario_type` filters; per-case detail can stay client-side because API runs are capped at 100 samples (PR 1) |
 | Trace timeline | No endpoint; `trace.jsonl` exists only in the artifact directory | `GET /runs/{id}/trace` (optionally `?case_id=`) streams validated v2 events; 404 when absent; explicit "unsupported trace schema version" for legacy v1 (PR 1) |
 | Tool runs | No `tool_use` task type, executor, results storage or routes; tool suites are CLI-only | Task type + migration, builtin toolset only, results route (PR 2, done) |
-| Comparison | `BenchmarkComparisonService` (MCQ) has no route; RAG comparison is `scripts/compare_rag_runs` only; no tool comparison | `GET /comparisons/mcq?baseline=&candidate=` and RAG equivalent reusing the existing services (PR 3); tool comparison is optional |
+| Comparison | `BenchmarkComparisonService` (MCQ) has no route; RAG comparison is `scripts/compare_rag_runs` only; no tool comparison | One `GET /runs/compare?baseline=&candidate=` for all three families, reusing the existing services (PR 3, done; tool comparison included) |
 | New-run form (optional) | `POST /runs` and `POST /rag-runs` exist, but no catalog of allowed options (prompt versions, retrievers, embedding profiles, guardrail limits) | Small read-only options endpoint, added in step 3 only if the form is built |
 | All screens | Browser access blocked without CORS | CORS for the configured local UI origin only (PR 1) |
 
@@ -287,17 +296,25 @@ Left out of `feature/api-tool-use` to keep it small:
 - **Summary-level `loop_latency_ms` aggregate** (also listed below).
 - **`_validate_identity` refactor:** RAG and tool application services carry
   near-identical copies; a shared helper is a refactor without behavior change.
-- **Tool run comparison** (optional part of PR 3).
 
 ### After `v1.0.0`
 
-- **`max_wall_time_seconds` integer/float hash difference.** A CLI tool config
-  that omits `max_wall_time_seconds` keeps the unvalidated default `60` (an
-  integer), while any validated value, from YAML or the API, is `60.0`.
-  Canonical hashing treats them differently, so the same budget gives different
-  `suite_hash` and `config_hash` (and run fingerprints). Normalizing it changes
-  existing CLI hashes, so it needs its own version bump and release, not a
-  silent fix.
+- **`max_wall_time_seconds` in the tool suite identity.** A tool run writes
+  its wall-time budget into every case policy before the suite snapshot is
+  hashed, so `suite_hash` changes with the budget although the cases do not.
+  Two symptoms: (1) a CLI config that omits `max_wall_time_seconds` keeps the
+  unvalidated default `60` (an integer) while any validated value, from YAML
+  or the API, is `60.0`, and canonical hashing treats them differently, so the
+  same budget gives different `suite_hash` and `config_hash` (and run
+  fingerprints); (2) two runs of one suite with different budgets have
+  different `suite_hash` values. The fix is to take the budget out of the
+  suite snapshot (it stays in `config_hash`) and normalize it to a float,
+  with an identity version bump and its own release, not a silent fix: it
+  changes existing hashes. The comparison endpoint's temporary rule (a
+  `suite_hash` difference is accepted when both runs used the same registered
+  suite dataset and only `max_wall_time_seconds` differs; see
+  [Run comparison](architecture.md#run-comparison)) is removed with that
+  change.
 
 ### Smaller follow-ups noted during 2.1 (not scheduled)
 

@@ -60,6 +60,7 @@ from llm_benchmark.runner import PipelineExecution, execute_benchmark
 from llm_benchmark.tool_use.run_preflight import ToolRunGuardrailPolicy
 from llm_benchmark.tool_use.run_resolution import ToolRunRequestError
 
+from .comparison_common import ComparisonRequestError
 from .cors import cors_origins_from_env, install_cors
 
 
@@ -210,6 +211,15 @@ def _install_exception_handlers(app: FastAPI) -> None:
                 "detail": (f"{error.entity} record was not found"),
                 "record_id": error.record_id,
             },
+        )
+
+    @app.exception_handler(ComparisonRequestError)
+    async def comparison_request_invalid(
+        _: Request, error: ComparisonRequestError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=error.status_code,
+            content={"detail": error.detail, "code": error.code},
         )
 
     @app.exception_handler(TraceNotFoundError)

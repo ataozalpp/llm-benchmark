@@ -1679,6 +1679,7 @@ READ_OPERATIONS = [
     ("/api/v1/runs", "get"),
     ("/api/v1/runs/{run_id}", "get"),
     ("/api/v1/runs/{run_id}/trace", "get"),
+    ("/api/v1/runs/compare", "get"),
     ("/api/v1/runs", "post"),
     ("/api/v1/rag-runs", "post"),
     ("/api/v1/tool-runs", "post"),

@@ -20,6 +20,8 @@ from .app_dependencies import (
     get_run_config_resolver,
     get_run_preflight_service,
 )
+from .comparison_common import ComparisonErrorBody
+from .run_comparison import RunComparison, build_run_comparison
 from .run_views import RunDetail, build_run_detail
 from .schemas import (
     RUN_LIST_DEFAULT_LIMIT,
@@ -113,6 +115,31 @@ def list_runs(
         total=page.total,
         limit=limit,
         offset=offset,
+    )
+
+
+# Declared before /{run_id} so "compare" is never read as a run id.
+@router.get(
+    "/compare",
+    response_model=RunComparison,
+    responses={
+        404: {"description": "Unknown run (record_id)"},
+        409: {"model": ComparisonErrorBody},
+    },
+)
+def compare_runs(
+    baseline: Annotated[int, Query(gt=0)],
+    candidate: Annotated[int, Query(gt=0)],
+    registry: RegistryRepositories = Depends(get_registry),
+    reader: RunArtifactReader = Depends(get_artifact_reader),
+) -> RunComparison:
+    """Two completed runs of one task type side by side: comparability with
+    reasons, varied settings, metrics with their own denominators (no
+    combined score), scenario-type breakdown and paired case outcomes. A
+    different task type or a run that is not completed answers 409; the same
+    run twice answers 422 (code ``same_run``)."""
+    return build_run_comparison(
+        registry, reader, baseline_id=baseline, candidate_id=candidate
     )
 
 

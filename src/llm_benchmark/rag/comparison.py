@@ -1,10 +1,11 @@
 """Compare query-level outcomes of two validated RAG runs.
 
-Inputs are result rows as written to ``results.jsonl`` plus the suite's
-scenarios, which supply corpus-level answerability (rows do not contain
-reference answers). Outcomes follow ``summarize_rag`` denominators: a case
-without an evaluation (invalid, incomplete or failed generation) counts as
-incorrect. No combined score is produced.
+Inputs are result rows as written to ``results.jsonl`` plus answerability per
+query: from the suite's scenarios (``compare_rag_outcomes``) or as recorded
+with each stored case (``compare_rag_outcomes_by_answerability``); rows do not
+contain reference answers. Outcomes follow ``summarize_rag`` denominators: a
+case without an evaluation (invalid, incomplete or failed generation) counts
+as incorrect. No combined score is produced.
 """
 
 from collections.abc import Mapping, Sequence
@@ -113,17 +114,37 @@ def compare_rag_outcomes(
     if not scenarios:
         raise ValueError("Comparison requires at least one scenario.")
 
-    baseline = _index_rows(baseline_rows, "Baseline")
-    candidate = _index_rows(candidate_rows, "Candidate")
     suite_ids = [scenario.query.query_id for scenario in scenarios]
-
     if len(set(suite_ids)) != len(suite_ids):
         raise ValueError("Suite has duplicate query IDs.")
-    if set(baseline) != set(suite_ids) or set(candidate) != set(suite_ids):
+
+    return compare_rag_outcomes_by_answerability(
+        baseline_rows,
+        candidate_rows,
+        {scenario.query.query_id: scenario.answerable for scenario in scenarios},
+    )
+
+
+def compare_rag_outcomes_by_answerability(
+    baseline_rows: Sequence[Mapping[str, object]],
+    candidate_rows: Sequence[Mapping[str, object]],
+    answerable_by_query: Mapping[str, bool],
+) -> dict[str, object]:
+    """Compare two runs over exactly the query IDs of ``answerable_by_query``."""
+    if not answerable_by_query:
+        raise ValueError("Comparison requires at least one scenario.")
+
+    baseline = _index_rows(baseline_rows, "Baseline")
+    candidate = _index_rows(candidate_rows, "Candidate")
+    suite_ids = set(answerable_by_query)
+
+    if set(baseline) != suite_ids or set(candidate) != suite_ids:
         raise ValueError("Runs must contain exactly the suite query IDs.")
 
-    answerable = sorted(s.query.query_id for s in scenarios if s.answerable)
-    unanswerable = sorted(s.query.query_id for s in scenarios if not s.answerable)
+    answerable = sorted(key for key, value in answerable_by_query.items() if value)
+    unanswerable = sorted(
+        key for key, value in answerable_by_query.items() if not value
+    )
     ordered = sorted(suite_ids)
 
     status_transitions: dict[str, list[str]] = {}

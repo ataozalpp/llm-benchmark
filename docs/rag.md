@@ -631,6 +631,20 @@ code 2 reports invalid or incompatible inputs.
 For one variable at a time, change only the prompt, only the structured
 output mode, or only the retriever between the two runs.
 
+**API comparison of registered runs.** `GET /api/v1/runs/compare` (see
+[Run comparison](architecture.md#run-comparison)) compares two completed
+API runs from the database and their artifacts; it needs no suite file,
+because `rag_case_results` carry `answerable` and `scenario_type`. It matches
+only `corpus_hash`, `suite_hash`, `evaluator_version` and
+`context_policy_version`; `k` and `max_context_chars` (and with them
+`evaluation_config_hash`) are reported as varied fields instead, so a K=4
+against K=2 pair is comparable there while this script rejects it. The API
+also breaks results down by scenario type, pairs `answer_contains_reference`
+and `abstention_attempted` (schema-version-3 summaries), and names the
+paired groups `both_correct`, `baseline_only_correct`,
+`candidate_only_correct` and `both_incorrect`. The script and its output
+format are unchanged.
+
 ## Prepared-context smoke
 
 `scripts/smoke_rag_openai_compatible.py` runs one refund-policy case with

@@ -2,7 +2,10 @@
 
 import pytest
 
-from llm_benchmark.rag.comparison import compare_rag_outcomes
+from llm_benchmark.rag.comparison import (
+    compare_rag_outcomes,
+    compare_rag_outcomes_by_answerability,
+)
 from llm_benchmark.rag.models import RagScenario
 from llm_benchmark.retrieval.models import RetrievalQuery
 
@@ -157,3 +160,29 @@ def test_invalid_rows_are_rejected(mutate, message):
 def test_scenarios_are_required():
     with pytest.raises(ValueError, match="at least one scenario"):
         compare_rag_outcomes(baseline_rows(), baseline_rows(), ())
+
+
+def test_recorded_answerability_gives_the_same_report_as_scenarios():
+    answerability = {s.query.query_id: s.answerable for s in SCENARIOS}
+
+    by_answerability = compare_rag_outcomes_by_answerability(
+        baseline_rows(), candidate_rows(), answerability
+    )
+
+    assert by_answerability == compare_rag_outcomes(
+        baseline_rows(), candidate_rows(), SCENARIOS
+    )
+
+
+@pytest.mark.parametrize(
+    "answerability, message",
+    [
+        ({}, "at least one scenario"),
+        ({"a1": True, "a2": True, "a3": True}, "exactly the suite query IDs"),
+    ],
+)
+def test_recorded_answerability_must_cover_the_runs(answerability, message):
+    with pytest.raises(ValueError, match=message):
+        compare_rag_outcomes_by_answerability(
+            baseline_rows(), candidate_rows(), answerability
+        )

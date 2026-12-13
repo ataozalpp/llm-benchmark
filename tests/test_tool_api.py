@@ -980,3 +980,35 @@ def test_queued_tool_run_detail_has_no_artifacts(tool_api):
     assert detail["identity"] is None
     assert detail["config"]["suite"] is None
     assert tool_api["client"].get(f"/api/v1/runs/{run_id}/trace").status_code == 404
+
+
+def test_two_synthetic_tool_runs_are_compared(tool_api):
+    model_id, dataset_id = register(tool_api)
+    baseline = submit(tool_api, model_id, dataset_id).json()["id"]
+    candidate = submit(
+        tool_api, model_id, dataset_id, max_wall_time_seconds=30
+    ).json()["id"]
+    work(tool_api)
+    work(tool_api)
+
+    response = tool_api["client"].get(
+        "/api/v1/runs/compare", params={"baseline": baseline, "candidate": candidate}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["task_type"] == "tool_use"
+    assert body["incomparable_reasons"] == []
+    assert body["comparable"] is True
+    assert [item["field"] for item in body["varied_fields"]] == ["max_wall_time_seconds"]
+    # suite_hash covers the wall-time budget written into each case policy;
+    # with the same suite dataset that difference alone does not block.
+    assert body["identity_differences"] == ["suite_hash", "config_hash"]
+    cases = body["cases"]
+    assert [pair["case_id"] for pair in cases["pairs"]] == sorted(FIXTURE_ORDER)
+    # The scripted demo provider answers the same way every run.
+    assert cases["divergent_case_count"] == 0
+    assert cases["final_answer_match"]["delta"] == 0
+    tokens = body["metrics"]["cost_and_speed"]["tokens"]["input_tokens"]
+    assert tokens["delta_status"] == "value_missing"
+    assert_no_location(response.text, tool_api)

@@ -1679,6 +1679,7 @@ READ_OPERATIONS = [
     ("/api/v1/runs", "get"),
     ("/api/v1/runs/{run_id}", "get"),
     ("/api/v1/runs/{run_id}/trace", "get"),
+    ("/api/v1/runs/compare", "get"),
     ("/api/v1/runs", "post"),
     ("/api/v1/rag-runs", "post"),
     ("/api/v1/tool-runs", "post"),
@@ -1734,6 +1735,17 @@ def test_read_api_response_schemas_are_closed_for_openapi_typescript() -> None:
             roots.append(schema.get("schema", {}))
     names = _reachable_schemas(document, roots)
     assert "HealthResponse" in names and "RunListPage" in names
+    # The comparison union, its three families and its 409 body are walked
+    # here too, so the closed-schema rule covers every nested pair model.
+    assert {
+        "McqRunComparison",
+        "RagRunComparison",
+        "ToolRunComparison",
+        "ComparisonErrorBody",
+        "ToolCasePair",
+        "RagCasePair",
+        "RatePair",
+    } <= names
     for name in sorted(names):
         assert "-" not in name, name
         _assert_no_open_schema(document["components"]["schemas"][name], name)

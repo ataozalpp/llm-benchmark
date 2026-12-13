@@ -4,6 +4,133 @@ This document summarizes completed software and local operational validation.
 The real-model results are small diagnostic smoke runs, not statistically
 sufficient model benchmarks.
 
+## Run comparison checkpoint (2026-12-14)
+
+`feature/api-run-comparison`: `GET /api/v1/runs/compare` for MCQ, RAG and
+tool-use runs (see [Run comparison](architecture.md#run-comparison)). No
+migration.
+
+- `ruff check .`: passed. Offline `pytest -q` (forced-offline Hugging Face
+  variables): **4265 passed, 16 skipped** (main: 4213 passed, 16 skipped). The 16 skips are
+  the same tests as on main (PostgreSQL tests without a test URL among them).
+- New tests: `tests/test_run_comparison_api.py` (preconditions 404 / 422
+  `same_run` / 409 `task_type_mismatch` / 409 `run_not_completed`; RAG, MCQ
+  and tool comparable pairs; each `identity_mismatch` field; unavailable
+  identity and summary; population and reference mismatches; varied fields
+  and factors; delta rules (`denominators_differ`, `value_missing`, latency
+  informational only); breakdown status; `divergent` versus
+  `answer_changed` / `tool_calls_changed`; paired outcome names; status
+  transitions; no URL, path or credential name in any response; the OpenAPI
+  union, closed schemas and the error code list),
+  `tests/test_rag_comparison.py` (`compare_rag_outcomes_by_answerability`),
+  `tests/test_comparison.py` (`assess()` beside the unchanged `compare()`),
+  `tests/test_tool_api.py` (two synthetic tool runs executed by the worker
+  and compared) and `tests/test_read_api.py` (the closed-schema walker now
+  asserts that it reaches the comparison models).
+
+### Real Kelpline runs (local SQLite, 2026-12-14)
+
+The five [Kelpline API runs](#kelpline-apiworker-parity-2026-12-12) on
+`runtime/llm_benchmark.db`, read through `python -m llm_benchmark.api` over
+HTTP (no new model requests). Each value keeps its own denominator.
+
+**Run 5 (bm25-k4-v1) → run 1 (bm25-k4-v3):** 200, `comparable: true`,
+`incomparable_reasons` empty. `varied_fields` only `prompt_version`
+(`rag-grounded-json-v1` → `rag-grounded-json-v3`), `varied_factors`
+`["prompt_version"]`, `multiple_factors_varied` false,
+`identity_differences` `["prompt_version"]`, no environment difference.
+
+| Metric | Baseline (5) | Candidate (1) | `delta_status` |
+|---|---|---|---|
+| Answer exact match | 5/17 | 1/17 | available |
+| Contains reference | 12/17 | 13/17 | available |
+| Unanswerable abstention | 0/5 | 0/5 | available |
+| Abstention attempted | 3/5 | 2/5 | available |
+| Completion | 17/22 | 20/22 | available |
+| Input / output tokens | 7621 / 924 | 8545 / 949 | available |
+
+- Cases: 22 paired, none only in one run. `answer_changed` 15;
+  **`divergent` 8**: `q-base-image`, `q-log-retention`, `q-overage-rate`,
+  `q-postgres-price`, `q-qlb-plan`, `q-secret-size`, `q-thicket-support`,
+  `q-webhook-header`. The other seven answer-text changes changed no measured
+  outcome.
+- Paired outcomes (`both_correct` / `baseline_only_correct` /
+  `candidate_only_correct` / `both_incorrect`): exact match 1 / 4 / 0 / 12;
+  contains 12 / 0 / 1 / 4; unanswerable abstention 0 / 0 / 0 / 5;
+  abstention attempted 2 / 1 / 0 / 2.
+- Status transitions: `invalid_response` → `completed` for `q-log-retention`,
+  `q-postgres-price`, `q-qlb-plan`.
+- Breakdown `available` for eight scenario types (`conflict_temporal`,
+  `distractor`, `injection`, `multi_hop`, `numeric`, `single_hop`,
+  `unanswerable_near_miss`, `unanswerable_out_of_scope`).
+
+**Run 1 → run 5 (reverse):** the same values with baseline and candidate
+swapped: paired outcomes mirrored (exact match 1 / 0 / 4 / 12, contains
+12 / 1 / 0 / 4, abstention attempted 2 / 0 / 1 / 2), the same eight divergent
+cases, transition `completed` → `invalid_response`.
+
+**Run 1 (bm25-k4-v3) → run 3 (bm25-k2-v3):** 200, `comparable: true`;
+`varied_fields` only `k` (4 → 2), `identity_differences`
+`["evaluation_config_hash"]`. `scripts/compare_rag_runs.py` rejects this
+pair (exit code 2) because it keeps `k` in its matching fields. Exact match
+1/17 → 4/17, contains 13/17 → 13/17, abstention attempted 2/5 → 3/5,
+completion 20/22 → 19/22, tokens 8545 / 949 → 6988 / 890. `divergent` 6
+(`q-base-image`, `q-invoice-day`, `q-large-pod-minutes`, `q-postgres-price`,
+`q-qlb-plan`, `q-webhook-header`), `answer_changed` 11; transition
+`completed` → `invalid_response` for `q-postgres-price`.
+
+No response contained a URL, path, credential name, `suite_path` or
+`output_dir`. These are diagnostic runs of one small local model, as in the
+Kelpline baseline; the comparison shows what changed, not a significant
+difference.
+
+### Docker Compose smoke (2026-12-14)
+
+Image built from `0d75f68` (`LLM_BENCHMARK_GIT_REVISION` set) on the
+maintainer's existing Compose volumes, which were kept; `migrate` found no
+new revision. `GET /health` 200. The database held 12 runs (MCQ 1–5 and 7,
+RAG 6 and 8–11, tool 12), all completed.
+
+- Preconditions: unknown run 999 → 404 (`record_id`); 4 → 4 → 422
+  `same_run`; tool 12 → RAG 11 and MCQ 4 → RAG 11 → 409
+  `task_type_mismatch`.
+- **MCQ, comparable pair (runs 4 → 5,** same dataset 2 and model 2, one
+  sample each): 200, `comparable: true`, no varied field and no identity or
+  environment difference, so `note` says the differences reflect generation
+  nondeterminism or endpoint changes. Accuracy 1/1 and 1/1 (delta 0.0),
+  parse success 1/1 and 1/1, request success 1/1 and 1/1; prompt and
+  completion tokens 41 / 3 on both (delta 0); reasoning tokens
+  `partially_measured` (not reported for the sample), so no delta.
+  Case `async-001`: `both_correct`, `divergent` false. Breakdown
+  `by_category`: `synthetic`. Latency informational only.
+- **MCQ, not comparable (runs 2 → 4,** same dataset, 2 against 1 sample):
+  200, `comparable: false`, reason `case_population_mismatch` (2 against 1);
+  `varied_fields` `dataset.sample_ids` and `dataset.sample_size`
+  (`dataset_selection`), `identity_differences`
+  `["dataset_manifest_hash"]`; every `delta_status` `not_comparable`, breakdown
+  `not_comparable`, `pairs` null, `baseline_only_case_ids` `["async-002"]`.
+  Runs 2 → 5 and 1 → 3 (dataset 1) gave the same reason.
+- RAG: runs 8 → 9 comparable with no varied field; 6 → 8 comparable with
+  `max_context_chars` (1000 → 2000) and the registered model varied
+  (`multiple_factors_varied` true), 2 divergent cases; 10 → 11 not comparable
+  (`identity_mismatch` on `suite_hash` and on `evaluator_version`
+  `rag-exact-v1` against `rag-match-v2`).
+- Tool, with the worker stopped: `POST /api/v1/tool-runs` with the dataset
+  and model of run 12 and `max_wall_time_seconds` 120 created run 13
+  `queued`; 12 → 13 gave 409 `run_not_completed` ("candidate run is
+  queued"). After the worker was started and completed run 13: 200,
+  `comparable: true`, `varied_fields` only `max_wall_time_seconds` (60.0 →
+  120.0), `identity_differences` `["suite_hash", "config_hash"]` (the
+  wall-time rule, see [Run comparison](architecture.md#run-comparison)),
+  environment difference `git_commit` (run 12 was built from an older
+  commit). All seven quality rates 5/5 (3/3 and 2/2 for the necessity
+  rates) on both runs, completion 5/5, 5 paired cases, 0 divergent, final
+  answer 5 `both_correct`; tokens `value_missing` (the demo provider reports
+  no usage). Run 13 stays in the Compose database. The stack was stopped
+  afterwards with `docker compose down` (volumes kept).
+- Demo-provider and mock results validate the pipeline only; they are not a
+  model-quality claim.
+
 ## Tool-use API checkpoint (2026-12-12)
 
 `feature/api-tool-use`: the `tool_use` task type through the API, the database
@@ -1851,7 +1978,8 @@ Complete forced-offline suite at that checkpoint: 234 passed, 0 failed, 0 warnin
 The service performs no database or artifact writes and emits no raw response,
 provider/internal error message, endpoint URL, credential reference, dataset
 URI/path, artifact path, or unrestricted metadata. It does not produce a
-composite score and is not yet exposed by a FastAPI comparison route.
+composite score and is not yet exposed by a FastAPI comparison route (it
+was later, see [Run comparison checkpoint](#run-comparison-checkpoint-2026-12-14)).
 
 Attempt/retry/backoff details, stop reasons, final-output tokens, HTTP/provider
 codes, costs, and partial-overlap comparisons are outside Phase 5A because the

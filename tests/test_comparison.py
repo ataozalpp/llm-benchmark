@@ -540,3 +540,62 @@ def test_rag_runs_are_rejected_by_multiple_choice_comparison():
         BenchmarkComparisonService._require_completed(
             run(1, 1, 1, task_type=TaskType.RAG)
         )
+
+
+def test_assess_reports_a_comparable_pair_like_compare():
+    service, _ = fixture()
+
+    assessment = service.assess(baseline_run_id=1, candidate_run_id=2)
+
+    assert assessment == service.compare(
+        baseline_run_id=1, candidate_run_id=2
+    ).comparability
+
+
+def test_assess_lists_every_blocking_difference_instead_of_raising():
+    service, state = fixture()
+    state["datasets"][2] = dataset(2, revision="rev-2")
+    state["samples"][2] = [sample(2, 3, "a", correct_answer="C")]
+
+    assessment = service.assess(baseline_run_id=1, candidate_run_id=2)
+
+    assert assessment.directly_comparable is False
+    assert assessment.sample_population_equal is False
+    assert assessment.evaluation_protocol_equal is False
+    assert assessment.blocking_differences == (
+        "sample_population",
+        "reference_data",
+        "dataset_revision",
+    )
+    with pytest.raises(SamplePopulationMismatchError):
+        service.compare(baseline_run_id=1, candidate_run_id=2)
+
+
+@pytest.mark.parametrize(
+    "samples, blocking",
+    [
+        ([], "sample_results_missing"),
+        ([sample(2, 3, "a"), sample(2, 4, "a")], "duplicate_sample_ids"),
+    ],
+)
+def test_assess_reports_missing_and_duplicate_samples(samples, blocking):
+    service, state = fixture()
+    state["samples"][2] = samples
+
+    assessment = service.assess(baseline_run_id=1, candidate_run_id=2)
+
+    assert assessment.blocking_differences == (blocking,)
+    assert assessment.sample_population_equal is False
+
+
+def test_assess_reports_missing_provenance_and_still_rejects_bad_requests():
+    service, state = fixture()
+    state["runs"][2] = state["runs"][2].model_copy(update={"summary_json": {}})
+
+    assessment = service.assess(baseline_run_id=1, candidate_run_id=2)
+
+    assert assessment.blocking_differences == ("evaluation_provenance_missing",)
+    with pytest.raises(SameRunComparisonError):
+        service.assess(baseline_run_id=1, candidate_run_id=1)
+    with pytest.raises(ComparisonRunNotFoundError):
+        service.assess(baseline_run_id=1, candidate_run_id=99)

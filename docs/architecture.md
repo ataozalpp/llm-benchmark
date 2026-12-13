@@ -51,7 +51,8 @@ The implementation currently provides two execution paths:
 | Run preflight | `src/llm_benchmark/run_preflight.py` | Apply bounded submission limits and validate the exact dataset selection |
 | Application service | `src/llm_benchmark/application.py` | Run lifecycle, short transaction boundaries, runner invocation, result persistence |
 | Worker | `src/llm_benchmark/worker.py` | Atomically claim one queued run, execute it outside the API request, and poll without busy waiting |
-| Comparison service | `src/llm_benchmark/comparison.py` | Read two completed runs through reader protocols, validate strict comparability, and return immutable comparisons |
+| Comparison service | `src/llm_benchmark/comparison.py` | Read two completed runs through reader protocols, validate strict comparability, and return immutable comparisons; `assess()` reports the same differences without raising |
+| Run comparison API | `src/llm_benchmark/api/run_comparison.py`, `comparison_common.py`, `mcq_comparison.py`, `rag_comparison.py`, `tool_comparison.py` | `GET /api/v1/runs/compare`: typed comparison of two completed runs per family, with reasons when they cannot be compared |
 | FastAPI boundary | `src/llm_benchmark/api/` | Strict schemas, dependency wiring, thin CRUD and Run routes, safe HTTP errors |
 | Read API views | `src/llm_benchmark/api/run_views.py`, `api/trace_schemas.py`, `api/cors.py` | Typed run list/detail/trace responses for the UI, safe config allowlist, CORS origins from the environment |
 | Tool suite files | `src/llm_benchmark/tool_use/suite_file.py` | Strict `tool_suite_json_v1` loader shared by CLI `suite_path` configs and uploaded tool suites |
@@ -1321,6 +1322,115 @@ origin must be `http(s)://host[:port]` without path, query or credentials;
 `*` or any invalid value fails at startup. The middleware allows only `GET`
 and `POST`, only the `Content-Type` request header, and no credentials.
 
+### Run comparison
+
+`GET /api/v1/runs/compare?baseline={id}&candidate={id}` puts two completed
+runs of one task type side by side. The response `RunComparison` =
+`McqRunComparison` | `RagRunComparison` | `ToolRunComparison` on `task_type`
+(`comparison_schema_version: 1`), with the same closed-schema rules as the
+other read routes. The logic lives in `api/run_comparison.py` (dispatch and
+preconditions), `api/comparison_common.py` (shared header, metric pairs,
+paired outcomes, varied fields) and one module per family
+(`api/mcq_comparison.py`, `api/rag_comparison.py`, `api/tool_comparison.py`).
+The run details are built with the run-detail code, so summary, config,
+identity and environment are read in one place. The route is declared before
+`/{run_id}`.
+
+| Condition | Status | `code` |
+| --- | --- | --- |
+| Unknown run | 404 | none (`record_id` body) |
+| `baseline == candidate` | 422 | `same_run` |
+| Different task types | 409 | `task_type_mismatch` |
+| A run that is not `completed` | 409 | `run_not_completed` (names the side and status) |
+| Same family, both completed, but not comparable | 200 | `comparable: false` with `incomparable_reasons` |
+
+A 200 with `comparable: false` still carries both runs' metrics and the varied
+settings, so the UI can show why the runs cannot be compared; it has no
+deltas, no breakdown (`status: not_comparable`) and `cases.pairs: null`, while
+the case IDs present in only one run are listed. Reason codes:
+`identity_mismatch` (with `field` and both values), `identity_unavailable`
+(manifest or artifacts unreadable), `summary_unavailable`,
+`case_population_mismatch`, `reference_mismatch` (the same case has a
+different reference: RAG `answerable`/`scenario_type`, MCQ correct answer or
+category, tool `tool_necessity`) and `case_results_invalid` (duplicate case
+IDs).
+
+**What must match.**
+
+- RAG: `corpus_hash`, `suite_hash`, `evaluator_version` and
+  `context_policy_version` from the manifest. `k` and `max_context_chars` sit
+  in `evaluation_config_hash`, so they are *varied fields*, not identity:
+  `k=4` against `k=2` is comparable. `scripts/compare_rag_runs.py` stays
+  stricter (see [RAG](rag.md#comparing-recorded-runs)).
+- Multiple-choice: the blocking differences of `BenchmarkComparisonService`
+  (dataset identity, revision, split, adapter, prompt template, parser,
+  evaluator, scoring mode, sample population), through its non-raising
+  `assess()`.
+- Tool use: `suite_hash`, `tool_catalog_hash`, `evaluator_version`,
+  `runtime_version` and `artifact_schema_version`, with the exception below.
+
+**Tool `suite_hash` and the wall-time budget.** A tool run writes its
+`max_wall_time_seconds` into every case policy before the suite snapshot is
+hashed (`tool_use/run_service.py`), so two runs of the same suite with
+different wall-time budgets have different `suite_hash` values although the
+cases are the same. Wall time is a setting a comparison is meant to vary, so
+the route accepts a `suite_hash` difference only when both runs used the
+**same registered suite dataset** and their `max_wall_time_seconds` differs;
+`suite_hash` is then listed in `identity_differences` instead of blocking.
+Uploaded datasets are content-addressed (`upload://sha256/...`, re-verified
+by checksum before use), so the same dataset ID means the same suite bytes,
+and with equal cases the wall-time budget is the only input left that can
+change the hash. Any other `suite_hash` difference is `identity_mismatch`.
+This rule is temporary: it goes away when `max_wall_time_seconds` is taken out
+of the suite identity with an identity version bump (see the
+[roadmap](roadmap.md#after-v100)).
+
+**Varied settings.** Both safe configs are flattened to dotted fields
+(`model.temperature`, `embedding.model_id`, ...) plus the registered model;
+`redacted_fields` and `schema_version` are never compared, so no URL, path or
+credential name can appear. Each `VariedField` has a `factor`: RAG
+`retriever`, `k`, `max_context_chars`, `prompt_version`,
+`structured_output`, `model`, `generation`; MCQ `model`, `generation`,
+`prompt_version`, `dataset_selection`; tool `model`, `generation`,
+`max_wall_time_seconds`, `runtime`. `multiple_factors_varied` is true when
+more than one factor changed (the effect cannot be attributed).
+`identity_differences` lists manifest or summary identity values that differ
+(for example `prompt_version`, `evaluation_config_hash`, `config_hash`), so a
+difference that the config does not show is still visible. With no
+difference at all, `note` says the results reflect nondeterminism or endpoint
+changes. `environment.differences` lists differing environment fields
+(`git_commit`, Python, OS, packages); machine identity is not recorded, so a
+different machine shows only at that level.
+
+**Metrics.** Each family keeps its groups (RAG quality, format and
+reliability, retrieval, cost and speed; MCQ quality, format, reliability,
+cost and speed; tool quality, reliability, cost and speed) and there is no
+combined score. A `RatePair` holds both rates with their own denominators;
+`delta` is given only when the runs are comparable, both values exist and
+the denominators are equal, otherwise `delta_status` says why
+(`not_comparable`, `value_missing`, `denominators_differ`,
+`partially_measured`). Token deltas need full measurement on both sides;
+latency and wall time are `informational_only` and never get a delta. The
+breakdown is RAG `by_scenario_type` (both summaries at schema version 2 or
+later) or MCQ `by_category`; tool summaries have no breakdown and the field
+is absent.
+
+**Cases.** Cases are paired by ID. `divergent` is true only when a measured
+outcome changed (RAG status, failure code, exact match, contains,
+abstention, evidence recall, citation validity; MCQ evaluation, request or
+parse status; tool stop reason, sequence, arguments, final answer, trajectory
+error, whether a tool was requested). A different answer text alone sets
+`answer_changed` (tool: `tool_calls_changed`, the executed tool names, since
+tool rows keep no answer text) and leaves `divergent` false. Paired outcomes
+use the same four names in every family: `both_correct`,
+`baseline_only_correct`, `candidate_only_correct`, `both_incorrect` (RAG
+exact match, contains, abstention and attempted abstention; MCQ correctness;
+tool final answer and trajectory). RAG contains and attempted abstention
+need two schema-version-3 summaries, otherwise `status: value_missing`.
+Status transitions list the case IDs per `from_status` → `to_status`. There
+is no pagination: API runs are capped at 100 cases by preflight, and the
+`divergent` flag is the filter.
+
 ## Tool-use API runs
 
 Registered tool-use runs ("tool-use lite") run only the built-in local
@@ -1745,8 +1855,12 @@ and unrestricted registry metadata.
 
 Phase 5A does not support partial-overlap comparison, attempt/retry/backoff
 analysis, stop-reason or HTTP/provider-code comparison, final-output-token
-comparison, cost comparison, or a FastAPI comparison endpoint. Some of those
-features require additional persisted data or a separate product contract.
+comparison, or cost comparison. Some of those features require additional
+persisted data or a separate product contract. The HTTP route came later:
+`GET /api/v1/runs/compare` (see [Run comparison](#run-comparison)) uses the
+non-raising `assess()` of this service for multiple-choice runs and answers
+`comparable: false` with reasons instead of an error; `compare()` keeps its
+raising behaviour.
 
 ## Next architectural increments
 
@@ -1796,7 +1910,8 @@ commands, boundaries and the MCP handoff.
 - Expanded API usage and operational documentation
 - Worker lease, heartbeat, stale-run recovery, and controlled retry design
 - Authentication, authorization, and registry trust-boundary hardening
-- Safe Comparison API, retry/resume, pricing, and additional task families
+- Retry/resume, pricing, and additional task families (the safe comparison
+  API exists: [Run comparison](#run-comparison))
 - Frontend only after stable backend contracts and operational boundaries
 
 ## Package organization
@@ -1868,6 +1983,7 @@ from the verified suite. Tool-use runs are routed to
 `tool_use/application.py:ToolApplicationService` and keep their case rows in
 `tool_case_results`; the API, worker and tool application modules never import
 MCP (a subprocess test checks `sys.modules`). The strict comparison service
-accepts multiple-choice runs only. No module in the API package imports
+accepts multiple-choice runs only; the comparison route adds RAG and tool-use
+comparison in the API package. No module in the API package imports
 SQLAlchemy or ORM models (a test checks every file). See
 [RAG](rag.md#api-and-worker-runs).

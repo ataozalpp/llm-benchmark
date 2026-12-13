@@ -12,8 +12,11 @@ from alembic.config import Config
 from fastapi.testclient import TestClient
 
 from llm_benchmark.api import create_app
+from llm_benchmark.application import _to_sample_input
+from llm_benchmark.config import load_config
 from llm_benchmark.db.records import RagCaseResultCreate
 from llm_benchmark.db.registry import create_registry_repositories
+from llm_benchmark.runner import execute_benchmark
 
 SECRET_DIR = "C:/secret/run-output"
 SECRET_URL = "http://10.9.8.7:1234/v1"
@@ -569,12 +572,6 @@ def test_compare_is_not_read_as_a_run_id(api) -> None:
     assert all("run_id" not in location for location in locations)
 
 
-def test_mcq_comparison_is_not_available_yet(api) -> None:
-    body = compare(api, mcq_run(api), mcq_run(api), status=409)
-
-    assert body["code"] == "comparison_unsupported"
-
-
 # --- Summary versions and breakdown ----------------------------------------------
 
 
@@ -820,13 +817,20 @@ def test_comparison_schema_is_closed_in_openapi() -> None:
     document = create_app(embedding_profiles={}).openapi()
     operation = document["paths"]["/api/v1/runs/compare"]["get"]
     schema = operation["responses"]["200"]["content"]["application/json"]["schema"]
-    assert schema == {"$ref": "#/components/schemas/RagRunComparison"}
+    assert schema["discriminator"] == {
+        "propertyName": "task_type",
+        "mapping": {
+            "multiple_choice": "#/components/schemas/McqRunComparison",
+            "rag": "#/components/schemas/RagRunComparison",
+        },
+    }
     conflict = operation["responses"]["409"]["content"]["application/json"]["schema"]
     assert conflict == {"$ref": "#/components/schemas/ComparisonErrorBody"}
     components = document["components"]["schemas"]
-    comparison = components["RagRunComparison"]
-    assert comparison["additionalProperties"] is False
-    assert set(comparison["required"]) == set(comparison["properties"])
+    for name in ("McqRunComparison", "RagRunComparison"):
+        comparison = components[name]
+        assert comparison["additionalProperties"] is False
+        assert set(comparison["required"]) == set(comparison["properties"])
     pair = components["RatePair"]
     assert set(pair["properties"]["delta_status"]["enum"]) == {
         "available",
@@ -836,3 +840,181 @@ def test_comparison_schema_is_closed_in_openapi() -> None:
         "partially_measured",
     }
 
+
+# --- Multiple choice ----------------------------------------------------------
+
+
+def mcq_completed_run(
+    context: dict[str, Any],
+    *,
+    cycle: list[str],
+    max_output_tokens: int | None = None,
+    dataset_id: int | None = None,
+    drop_sample: bool = False,
+) -> int:
+    """An MCQ run executed offline with the mock provider and stored like the worker."""
+    context["count"] += 1
+    config = load_config(Path("configs/mock_smoke.yaml"))
+    model = config.models[0].model_copy(
+        update={"scenario_cycle": cycle, "max_output_tokens": max_output_tokens}
+    )
+    config = config.model_copy(
+        update={
+            "output_dir": context["output_root"] / "mcq" / str(context["count"]),
+            "models": [model],
+        }
+    )
+    execution = execute_benchmark(config)
+    summary = json.loads(json.dumps(execution.summary, default=str))
+    samples = [_to_sample_input(result) for result in execution.results]
+    if drop_sample:
+        samples = samples[1:]
+    registry = context["registry"]
+    run = registry.runs.create_queued(
+        experiment_name=f"mcq-{context['count']}",
+        model_id=context["model"],
+        dataset_id=dataset_id or context["datasets"]["multiple_choice"],
+        resolved_config=config.model_dump(mode="json"),
+        config_hash="c" * 64,
+        seed=config.seed,
+        sample_count=len(samples),
+        artifact_directory=str(execution.run_dir),
+        task_type="multiple_choice",
+    )
+    registry.samples.add_many(run.id, samples)
+    registry.runs.transition_status(run.id, "running")
+    registry.runs.transition_status(run.id, "completed", summary=summary)
+    return run.id
+
+
+def test_mcq_pairs_are_compared_instead_of_unsupported(api) -> None:
+    baseline = mcq_completed_run(api, cycle=["correct", "incorrect"])
+    candidate = mcq_completed_run(api, cycle=["incorrect", "correct"])
+
+    response = api["client"].get(
+        "/api/v1/runs/compare", params={"baseline": baseline, "candidate": candidate}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "code" not in body
+    assert body["task_type"] == "multiple_choice"
+    assert body["comparable"] is True
+    assert body["incomparable_reasons"] == []
+    fields = {item["field"]: item for item in body["varied_fields"]}
+    assert set(fields) == {"models[0].scenario_cycle"}
+    assert fields["models[0].scenario_cycle"]["factor"] == "generation"
+    assert body["identity_differences"] == []
+    assert body["environment"]["status"] == "available"
+    tmp = api["tmp_path"]
+    for secret in ("mcq_fixture.jsonl", "output_dir", tmp.as_posix(), json.dumps(str(tmp))[1:-1]):
+        assert secret not in response.text
+
+
+def test_mcq_metrics_breakdown_and_case_transitions(api) -> None:
+    baseline = mcq_completed_run(api, cycle=["correct", "incorrect"])
+    candidate = mcq_completed_run(
+        api, cycle=["incorrect", "unparseable"], max_output_tokens=64
+    )
+
+    body = compare(api, baseline, candidate)
+
+    assert body["varied_factors"] == ["generation"]
+    accuracy = body["metrics"]["quality"]["accuracy"]
+    total = body["metrics"]["total_samples"]["baseline"]
+    assert accuracy["baseline"]["denominator"] == total
+    assert accuracy["candidate"]["numerator"] == 0
+    assert accuracy["delta_status"] == "available"
+    assert accuracy["delta"] == pytest.approx(-accuracy["baseline"]["rate"])
+    assert body["metrics"]["format"]["parse_success"]["delta_status"] == "available"
+    timing = body["metrics"]["cost_and_speed"]["timing"]
+    assert timing["informational_only"] is True
+    assert "delta" not in timing["latency_mean_ms"]
+    tokens = body["metrics"]["cost_and_speed"]["tokens"]["total_tokens"]
+    assert tokens["delta_status"] == "available"
+
+    breakdown = body["breakdown"]
+    assert breakdown["status"] == "available"
+    categories = [item["category"] for item in breakdown["by_category"]]
+    assert categories == sorted(categories) and categories
+
+    cases = body["cases"]
+    assert cases["status"] == "available"
+    assert cases["case_count"] == total
+    correct = cases["correct"]
+    assert correct["candidate_only_correct"]["count"] == 0
+    assert correct["both_correct"]["count"] == 0
+    assert correct["baseline_only_correct"]["count"] == (
+        accuracy["baseline"]["numerator"]
+    )
+    transitions = {
+        (item["from_status"], item["to_status"]): item["case_ids"]
+        for item in cases["status_transitions"]
+    }
+    assert set(transitions) <= {
+        ("correct", "incorrect"),
+        ("incorrect", "unparseable"),
+        ("correct", "unparseable"),
+        ("incorrect", "incorrect"),
+    }
+    assert transitions[("correct", "incorrect")] == (
+        correct["baseline_only_correct"]["case_ids"]
+    )
+    pairs = {pair["sample_id"]: pair for pair in cases["pairs"]}
+    flipped = transitions[("correct", "incorrect")][0]
+    assert pairs[flipped]["divergent"] is True
+    assert pairs[flipped]["changes"][0] == "evaluation_status"
+    assert pairs[flipped]["correct_answer"] is not None
+
+
+def test_mcq_wrong_answer_change_alone_is_not_divergent(api) -> None:
+    baseline = mcq_completed_run(api, cycle=["incorrect"])
+    candidate = mcq_completed_run(api, cycle=["incorrect"])
+
+    body = compare(api, baseline, candidate)
+
+    assert body["note"].startswith("Identical configuration")
+    assert body["cases"]["divergent_case_count"] == 0
+    assert body["cases"]["status_transitions"] == []
+
+
+def test_mcq_dataset_difference_is_not_comparable(api) -> None:
+    other = api["registry"].datasets.create(
+        name="other-mcq-dataset",
+        source_type="uploaded",
+        source_uri="upload://sha256/" + "d" * 64,
+        revision="v2",
+        split="test",
+        task_type="multiple_choice",
+        adapter_type="local_jsonl",
+    ).id
+    baseline = mcq_completed_run(api, cycle=["correct"])
+    candidate = mcq_completed_run(api, cycle=["correct"], dataset_id=other)
+
+    body = compare(api, baseline, candidate)
+
+    assert body["comparable"] is False
+    reasons = {item["field"]: item for item in body["incomparable_reasons"]}
+    assert {"dataset_identity", "dataset_source_identity", "dataset_revision"} <= set(
+        reasons
+    )
+    assert {item["code"] for item in reasons.values()} == {"identity_mismatch"}
+    assert body["metrics"]["quality"]["accuracy"]["delta_status"] == "not_comparable"
+    assert body["breakdown"] == {"status": "not_comparable", "by_category": None}
+    assert body["cases"]["pairs"] is None
+
+
+def test_mcq_sample_population_difference_lists_only_cases(api) -> None:
+    baseline = mcq_completed_run(api, cycle=["correct"])
+    candidate = mcq_completed_run(api, cycle=["correct"], drop_sample=True)
+
+    body = compare(api, baseline, candidate)
+
+    assert body["comparable"] is False
+    assert [item["code"] for item in body["incomparable_reasons"]] == [
+        "case_population_mismatch"
+    ]
+    cases = body["cases"]
+    assert len(cases["baseline_only_case_ids"]) == 1
+    assert cases["candidate_only_case_ids"] == []
+    assert cases["correct"]["status"] == "not_comparable"

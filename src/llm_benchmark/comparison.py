@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass, field
 from math import ceil, floor
 from statistics import mean
 from typing import Any, Protocol
@@ -182,6 +183,49 @@ class BenchmarkComparisonResult(ImmutableRecord):
     samples: tuple[SampleComparison, ...]
 
 
+@dataclass
+class _Inspection:
+    baseline_model: ModelRecord
+    candidate_model: ModelRecord
+    baseline_dataset: DatasetRecord
+    candidate_dataset: DatasetRecord
+    baseline_endpoint: ProviderEndpointRecord = None  # type: ignore[assignment]
+    candidate_endpoint: ProviderEndpointRecord = None  # type: ignore[assignment]
+    baseline_by_id: dict[str, SampleResultRecord] = field(default_factory=dict)
+    candidate_by_id: dict[str, SampleResultRecord] = field(default_factory=dict)
+    blocking: list[str] = field(default_factory=list)
+    conditional: list[str] = field(default_factory=list)
+    contextual: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    error: ComparisonError | None = None
+
+    def block(self, name: str | None, error: ComparisonError | None) -> None:
+        # The first error found is the one compare() raises, in the order the
+        # checks have always run.
+        if name is not None:
+            self.blocking.append(name)
+        if self.error is None and error is not None:
+            self.error = error
+
+    def assessment(self) -> ComparabilityAssessment:
+        population_blocks = {
+            "sample_results_missing",
+            "duplicate_sample_ids",
+            "sample_population",
+        }
+        return ComparabilityAssessment(
+            directly_comparable=not self.blocking,
+            sample_population_equal=not population_blocks & set(self.blocking),
+            evaluation_protocol_equal=not self.blocking,
+            generation_policy_equal=not self.conditional,
+            serving_context_equal=not self.contextual,
+            blocking_differences=tuple(self.blocking),
+            conditional_differences=tuple(self.conditional),
+            contextual_differences=tuple(self.contextual),
+            warnings=tuple(self.warnings),
+        )
+
+
 class BenchmarkComparisonService:
     """Compare two completed runs without database or artifact writes."""
 
@@ -203,71 +247,17 @@ class BenchmarkComparisonService:
     def compare(
         self, *, baseline_run_id: int, candidate_run_id: int
     ) -> BenchmarkComparisonResult:
-        if baseline_run_id == candidate_run_id:
-            raise SameRunComparisonError("Two distinct completed runs are required")
-        baseline_run = self._get_run(baseline_run_id)
-        candidate_run = self._get_run(candidate_run_id)
-        self._require_completed(baseline_run)
-        self._require_completed(candidate_run)
-
-        baseline_samples = self._samples.list_by_run_id(baseline_run.id)
-        candidate_samples = self._samples.list_by_run_id(candidate_run.id)
-        if not baseline_samples or not candidate_samples:
-            raise MissingComparisonDataError(
-                "Both completed runs must contain sample results"
-            )
-        baseline_by_id = _index_samples(baseline_samples)
-        candidate_by_id = _index_samples(candidate_samples)
-        if set(baseline_by_id) != set(candidate_by_id):
-            raise SamplePopulationMismatchError(
-                "Runs contain different sample populations"
-            )
-
+        baseline_run, candidate_run = self._completed_pair(
+            baseline_run_id, candidate_run_id
+        )
+        inspection = self._inspect(baseline_run, candidate_run)
+        if inspection.error is not None:
+            raise inspection.error
+        assessment = inspection.assessment()
+        baseline_by_id = inspection.baseline_by_id
+        candidate_by_id = inspection.candidate_by_id
         ordered_ids = sorted(baseline_by_id)
-        for sample_id in ordered_ids:
-            left, right = baseline_by_id[sample_id], candidate_by_id[sample_id]
-            if (
-                left.correct_answer != right.correct_answer
-                or left.category != right.category
-            ):
-                raise ReferenceDataMismatchError(
-                    "Aligned samples contain different reference data"
-                )
-
-        baseline_model = self._models.get_by_id(baseline_run.model_id)
-        candidate_model = self._models.get_by_id(candidate_run.model_id)
-        baseline_dataset = self._datasets.get_by_id(baseline_run.dataset_id)
-        candidate_dataset = self._datasets.get_by_id(candidate_run.dataset_id)
-        baseline_endpoint = self._endpoints.get_by_id(baseline_model.endpoint_id)
-        candidate_endpoint = self._endpoints.get_by_id(candidate_model.endpoint_id)
-
-        blocking = _blocking_differences(
-            baseline_run, candidate_run, baseline_dataset, candidate_dataset
-        )
-        if blocking:
-            raise IncompatibleRunsError(
-                "Runs use incompatible evaluation provenance: " + ", ".join(blocking)
-            )
-        conditional = _conditional_differences(
-            baseline_run, candidate_run, baseline_model, candidate_model
-        )
-        contextual = _contextual_differences(
-            baseline_model, candidate_model, baseline_endpoint, candidate_endpoint
-        )
-        warnings = _summary_consistency_warnings(
-            baseline_run, candidate_run, baseline_samples, candidate_samples
-        )
-        assessment = ComparabilityAssessment(
-            directly_comparable=True,
-            sample_population_equal=True,
-            evaluation_protocol_equal=True,
-            generation_policy_equal=not conditional,
-            serving_context_equal=not contextual,
-            blocking_differences=(),
-            conditional_differences=tuple(conditional),
-            contextual_differences=tuple(contextual),
-            warnings=tuple(warnings),
-        )
+        baseline_samples = list(baseline_by_id.values())
 
         pairs = [(baseline_by_id[item], candidate_by_id[item]) for item in ordered_ids]
         categories = tuple(
@@ -287,10 +277,16 @@ class BenchmarkComparisonService:
         )
         return BenchmarkComparisonResult(
             baseline=_context(
-                baseline_run, baseline_model, baseline_dataset, baseline_endpoint
+                baseline_run,
+                inspection.baseline_model,
+                inspection.baseline_dataset,
+                inspection.baseline_endpoint,
             ),
             candidate=_context(
-                candidate_run, candidate_model, candidate_dataset, candidate_endpoint
+                candidate_run,
+                inspection.candidate_model,
+                inspection.candidate_dataset,
+                inspection.candidate_endpoint,
             ),
             comparability=assessment,
             aggregate=_aggregate(
@@ -299,6 +295,123 @@ class BenchmarkComparisonService:
             categories=categories,
             samples=tuple(_sample_comparison(left, right) for left, right in pairs),
         )
+
+    def assess(
+        self, *, baseline_run_id: int, candidate_run_id: int
+    ) -> ComparabilityAssessment:
+        """Comparability of two completed runs without raising for incompatibility.
+
+        Same, missing and non-completed runs still raise. Every other reason
+        ``compare`` rejects a pair for is a ``blocking_differences`` entry.
+        """
+        baseline_run, candidate_run = self._completed_pair(
+            baseline_run_id, candidate_run_id
+        )
+        return self._inspect(baseline_run, candidate_run).assessment()
+
+    def _completed_pair(
+        self, baseline_run_id: int, candidate_run_id: int
+    ) -> tuple[BenchmarkRunRecord, BenchmarkRunRecord]:
+        if baseline_run_id == candidate_run_id:
+            raise SameRunComparisonError("Two distinct completed runs are required")
+        baseline_run = self._get_run(baseline_run_id)
+        candidate_run = self._get_run(candidate_run_id)
+        self._require_completed(baseline_run)
+        self._require_completed(candidate_run)
+        return baseline_run, candidate_run
+
+    def _inspect(
+        self, baseline_run: BenchmarkRunRecord, candidate_run: BenchmarkRunRecord
+    ) -> "_Inspection":
+        """Collect every blocking difference; ``error`` is the one compare raises."""
+        inspection = _Inspection(
+            baseline_model=self._models.get_by_id(baseline_run.model_id),
+            candidate_model=self._models.get_by_id(candidate_run.model_id),
+            baseline_dataset=self._datasets.get_by_id(baseline_run.dataset_id),
+            candidate_dataset=self._datasets.get_by_id(candidate_run.dataset_id),
+        )
+        inspection.baseline_endpoint = self._endpoints.get_by_id(
+            inspection.baseline_model.endpoint_id
+        )
+        inspection.candidate_endpoint = self._endpoints.get_by_id(
+            inspection.candidate_model.endpoint_id
+        )
+
+        baseline_samples = self._samples.list_by_run_id(baseline_run.id)
+        candidate_samples = self._samples.list_by_run_id(candidate_run.id)
+        if not baseline_samples or not candidate_samples:
+            inspection.block(
+                "sample_results_missing",
+                MissingComparisonDataError(
+                    "Both completed runs must contain sample results"
+                ),
+            )
+        else:
+            try:
+                inspection.baseline_by_id = _index_samples(baseline_samples)
+                inspection.candidate_by_id = _index_samples(candidate_samples)
+            except DuplicateSampleResultError as error:
+                inspection.block("duplicate_sample_ids", error)
+        left, right = inspection.baseline_by_id, inspection.candidate_by_id
+        if left and right and set(left) != set(right):
+            inspection.block(
+                "sample_population",
+                SamplePopulationMismatchError(
+                    "Runs contain different sample populations"
+                ),
+            )
+        if any(
+            left[item].correct_answer != right[item].correct_answer
+            or left[item].category != right[item].category
+            for item in sorted(set(left) & set(right))
+        ):
+            inspection.block(
+                "reference_data",
+                ReferenceDataMismatchError(
+                    "Aligned samples contain different reference data"
+                ),
+            )
+
+        try:
+            blocking = _blocking_differences(
+                baseline_run,
+                candidate_run,
+                inspection.baseline_dataset,
+                inspection.candidate_dataset,
+            )
+        except PersistedComparisonDataError as error:
+            inspection.block("evaluation_provenance_missing", error)
+        else:
+            for name in blocking:
+                inspection.block(name, None)
+            if blocking:
+                inspection.block(
+                    None,
+                    IncompatibleRunsError(
+                        "Runs use incompatible evaluation provenance: "
+                        + ", ".join(blocking)
+                    ),
+                )
+        try:
+            inspection.conditional = _conditional_differences(
+                baseline_run,
+                candidate_run,
+                inspection.baseline_model,
+                inspection.candidate_model,
+            )
+        except PersistedComparisonDataError as error:
+            inspection.block("generation_provenance_missing", error)
+        inspection.contextual = _contextual_differences(
+            inspection.baseline_model,
+            inspection.candidate_model,
+            inspection.baseline_endpoint,
+            inspection.candidate_endpoint,
+        )
+        if not inspection.blocking:
+            inspection.warnings = _summary_consistency_warnings(
+                baseline_run, candidate_run, baseline_samples, candidate_samples
+            )
+        return inspection
 
     def _get_run(self, run_id: int) -> BenchmarkRunRecord:
         try:

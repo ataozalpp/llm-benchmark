@@ -34,10 +34,12 @@ from .comparison_common import (
     StatusTransition,
     TokenTotalPair,
     compare_environments,
+    list_item,
     mean_pair,
     named_counts,
     paired_outcome,
     rate_pair,
+    safe_settings,
     status_transitions,
     token_pair,
     unavailable_outcome,
@@ -45,7 +47,6 @@ from .comparison_common import (
     varied_fields,
 )
 from .run_views import RagMetrics, RagRunDetail, RagRunSummary
-from .schemas import RunListItem
 
 # Identity fields both runs must share to be comparable.
 RAG_MATCHING_FIELDS = (
@@ -287,9 +288,7 @@ def build_rag_comparison(
                 )
             )
 
-    fields = varied_fields(
-        _settings(baseline), _settings(candidate), rag_factor
-    )
+    fields = varied_fields(safe_settings(baseline), safe_settings(candidate), rag_factor)
     factors = varied_factors(fields)
     identity_differences = _identity_differences(baseline, candidate)
     both_v3 = all(
@@ -299,8 +298,8 @@ def build_rag_comparison(
     return RagRunComparison(
         comparison_schema_version=COMPARISON_SCHEMA_VERSION,
         task_type="rag",
-        baseline=_list_item(baseline),
-        candidate=_list_item(candidate),
+        baseline=list_item(baseline),
+        candidate=list_item(candidate),
         comparable=comparable,
         incomparable_reasons=reasons,
         varied_fields=fields,
@@ -320,12 +319,6 @@ def build_rag_comparison(
             candidate_only,
             both_v3,
         ),
-    )
-
-
-def _list_item(detail: RagRunDetail) -> RunListItem:
-    return RunListItem.model_validate(
-        {name: getattr(detail, name) for name in RunListItem.model_fields}
     )
 
 
@@ -379,16 +372,6 @@ def _reference_reasons(
                 )
             )
     return reasons
-
-
-def _settings(detail: RagRunDetail) -> dict[str, Any]:
-    values: dict[str, Any] = {"registered_model": {"id": detail.model.id}}
-    if detail.config is not None:
-        config = detail.config.model_dump(mode="json")
-        config.pop("redacted_fields")
-        config.pop("schema_version")
-        values.update(config)
-    return values
 
 
 def _identity_differences(baseline: RagRunDetail, candidate: RagRunDetail) -> list[str]:

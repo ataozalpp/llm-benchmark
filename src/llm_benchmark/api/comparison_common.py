@@ -222,6 +222,49 @@ class TokenTotalPair(ComparisonModel):
     delta_status: DeltaStatus
 
 
+class IntTotalPair(ComparisonModel):
+    """A summed count with the number of cases (or turns) that did not report it."""
+
+    baseline: int | None
+    candidate: int | None
+    baseline_missing_count: int | None
+    candidate_missing_count: int | None
+    delta: int | None = Field(
+        description="candidate - baseline; only when no case of either run "
+        "is missing the count and both runs have the same population."
+    )
+    delta_status: DeltaStatus
+
+
+def int_total_pair(
+    baseline: tuple[int | None, int, int] | None,
+    candidate: tuple[int | None, int, int] | None,
+    comparable: bool,
+) -> IntTotalPair:
+    """Each side is (sum, missing count, population) or None without a summary."""
+    status: DeltaStatus
+    delta = None
+    if not comparable:
+        status = "not_comparable"
+    elif baseline is None or candidate is None or None in (baseline[0], candidate[0]):
+        status = "value_missing"
+    elif baseline[1] or candidate[1]:
+        status = "partially_measured"
+    elif baseline[2] != candidate[2]:
+        status = "denominators_differ"
+    else:
+        status = "available"
+        delta = candidate[0] - baseline[0]  # type: ignore[operator]
+    return IntTotalPair(
+        baseline=None if baseline is None else baseline[0],
+        candidate=None if candidate is None else candidate[0],
+        baseline_missing_count=None if baseline is None else baseline[1],
+        candidate_missing_count=None if candidate is None else candidate[1],
+        delta=delta,
+        delta_status=status,
+    )
+
+
 class FloatPair(ComparisonModel):
     """Side-by-side values without a delta (latency is information only)."""
 
@@ -429,3 +472,21 @@ class ComparisonHeader(ComparisonModel):
     )
     note: str | None
     environment: EnvironmentComparison
+
+
+def list_item(detail: RunListItem) -> RunListItem:
+    """The compact run row of a run detail (a RunListItem subclass)."""
+    return RunListItem.model_validate(
+        {name: getattr(detail, name) for name in RunListItem.model_fields}
+    )
+
+
+def safe_settings(detail: Any, *, drop: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Safe config of a run detail plus its registered model, for varied_fields."""
+    values: dict[str, Any] = {"registered_model": {"id": detail.model.id}}
+    if detail.config is not None:
+        config = detail.config.model_dump(mode="json")
+        for name in ("redacted_fields", "schema_version", *drop):
+            config.pop(name, None)
+        values.update(config)
+    return values

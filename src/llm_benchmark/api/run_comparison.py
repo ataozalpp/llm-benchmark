@@ -10,15 +10,21 @@ reasons, and metrics are shown without deltas.
 
 from __future__ import annotations
 
+from typing import Annotated
+
+from pydantic import Field
+
 from llm_benchmark.db.registry import RegistryRepositories
 from llm_benchmark.run_artifacts import RunArtifactReader
 
 from .comparison_common import ComparisonRequestError
+from .mcq_comparison import McqRunComparison, build_mcq_comparison
 from .rag_comparison import RagRunComparison, build_rag_comparison
-from .run_views import RagRunDetail, build_run_detail
+from .run_views import McqRunDetail, RagRunDetail, build_run_detail
 
-# Becomes a union discriminated on task_type once MCQ and tool-use join.
-RunComparison = RagRunComparison
+RunComparison = Annotated[
+    McqRunComparison | RagRunComparison, Field(discriminator="task_type")
+]
 
 
 def build_run_comparison(
@@ -27,7 +33,7 @@ def build_run_comparison(
     *,
     baseline_id: int,
     candidate_id: int,
-) -> RagRunComparison:
+) -> McqRunComparison | RagRunComparison:
     if baseline_id == candidate_id:
         raise ComparisonRequestError(
             "same_run", "Baseline and candidate must be two different runs"
@@ -49,13 +55,15 @@ def build_run_comparison(
                 f"Only completed runs can be compared: {label} run is "
                 f"{record.status.value}",
             )
-    if baseline_type != "rag":
+    if baseline_type == "tool_use":
         raise ComparisonRequestError(
             "comparison_unsupported",
             f"Comparison of {baseline_type} runs is not available yet",
         )
     baseline = build_run_detail(baseline_record, reader)
     candidate = build_run_detail(candidate_record, reader)
+    if isinstance(baseline, McqRunDetail) and isinstance(candidate, McqRunDetail):
+        return build_mcq_comparison(registry, baseline, candidate)
     assert isinstance(baseline, RagRunDetail) and isinstance(candidate, RagRunDetail)
     return build_rag_comparison(
         baseline,

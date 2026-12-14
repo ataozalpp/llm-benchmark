@@ -39,7 +39,7 @@ Releases so far: `v0.2.0` (RAG evaluation through the API and worker).
 | 14 Security | Deferred | Future work (S3); UI is local-only: API and UI bound to `127.0.0.1`, CORS limited to the local UI origin |
 | 15 vLLM | Deferred | Future work (S3) |
 | 16 Comparison API | Done (step 2) | `GET /api/v1/runs/compare` for MCQ, RAG and tool-use runs: comparability with reasons, varied fields (RAG `k`/`max_context_chars` included), separate metric pairs, breakdown, paired cases; see [Run comparison](architecture.md#run-comparison) |
-| 17 Results UI | Planned (step 3) | `feature/results-ui` |
+| 17 Results UI | In progress (step 3) | UI-1 scaffold in `feature/ui-scaffold`: app shell, generated API client, frontend CI job with an OpenAPI drift check; screens in UI-2 to UI-5 |
 | 18 Release | Planned (step 4) | `release/v1.0.0` |
 
 ## Workflow
@@ -63,7 +63,8 @@ Releases so far: `v0.2.0` (RAG evaluation through the API and worker).
 2. Push early (`git push -u origin <branch>`) and at the end of every session.
 3. Open a draft PR from the provided link; mark it ready when the gate passes,
    then **Squash and merge** and delete the branch on GitHub.
-4. **Merge gate:** CI green (ruff + offline pytest); for migrations, SQLite
+4. **Merge gate:** CI green (Python job: ruff + offline pytest; frontend job:
+   lint, typecheck, tests, build, OpenAPI drift); for migrations, SQLite
    upgrade/downgrade/re-upgrade and `pytest tests/test_postgresql.py` locally;
    for API/worker changes, a Docker Compose smoke; README/docs/validation
    updated; no `outputs/`, `runtime/`, model or dataset caches committed.
@@ -77,7 +78,7 @@ Releases so far: `v0.2.0` (RAG evaluation through the API and worker).
 ### PR checklist
 
 ```text
-[ ] CI: ruff check . and offline pytest green
+[ ] CI: ruff check . and offline pytest green; frontend job (lint, typecheck, tests, build, OpenAPI drift) green
 [ ] Tests for new/changed behavior; existing contracts (config hashes, prompt/evaluator versions, artifact fields) preserved or versions bumped
 [ ] Migration: SQLite upgrade/downgrade/re-upgrade + pytest tests/test_postgresql.py (local)
 [ ] API/worker changed: docker compose smoke (submit -> worker -> completed)
@@ -202,15 +203,43 @@ Driven by the [API gap analysis](#api-gap-analysis) below. Suggested split:
 
 #### Step 3 — `feature/results-ui` (phase 17)
 
-- React + Vite + TypeScript, Tailwind + shadcn/ui, TanStack Query, Recharts;
-  API types generated from `/openapi.json` with `openapi-typescript`.
-- Screens: run list; run detail (separate metric cards, **no composite score**;
-  `scenario_type` and error-taxonomy breakdowns; `git_commit`/fingerprint);
-  case detail; trace timeline; comparison; optional new-run form.
-- If the new-run form is built, its read-only "allowed options" endpoint
-  (prompt versions, retrievers, embedding profiles, guardrail limits) is added
-  in this step, not in step 2.
-- `ui` service in Docker Compose, published on `127.0.0.1` only.
+A read-only results UI in `ui/`:
+
+- **Stack:** React, Vite and TypeScript (strict), Tailwind with the design
+  tokens in `@theme`, React Router and TanStack Query.
+- **API client:** `openapi-fetch` over types that `openapi-typescript`
+  generates from the exported OpenAPI document.
+- **No component kit** such as shadcn/ui. Headless Radix primitives are added
+  one at a time, and only when a screen needs one.
+- **Charting library:** to be decided in the step that first needs a chart.
+
+Split into one branch and PR per sub-step:
+
+1. **UI-1 — scaffold** (`feature/ui-scaffold`).
+   - Project setup: Node 26 via `ui/.nvmrc`, `engines` and `engine-strict`.
+   - OpenAPI export script and the generated, committed `schema.ts`.
+   - App shell with the top menu, the routes as empty page skeletons, a 404
+     page and an API status indicator bound to `/health`.
+   - Shared loading, error and empty states.
+   - A CI `frontend` job: lint, typecheck, tests, build and the OpenAPI drift
+     check.
+2. **UI-2 — run list and run detail.**
+   - Run list with filters and pagination.
+   - Run detail with separate metric cards (**no composite score**),
+     `scenario_type` and error-taxonomy breakdowns, identity, `git_commit`
+     and fingerprint.
+3. **UI-3 — comparison** (baseline/candidate). The design is ready, and this is
+   the project's main screen.
+   - Comparability and its reasons.
+   - Varied fields.
+   - Separate metric pairs.
+   - Paired cases.
+4. **UI-4 — case detail and trace timeline.**
+5. **UI-5 — Datasets and Models read-only screens,** plus a `ui` service in
+   Docker Compose, published on `127.0.0.1` only.
+
+The new-run form, and the read-only "allowed options" endpoint it would need,
+are outside `v1.0.0`.
 
 #### Step 4 — `release/v1.0.0` (phase 18)
 
@@ -220,6 +249,9 @@ Driven by the [API gap analysis](#api-gap-analysis) below. Suggested split:
   in the `dev` extra: move it to a runtime/seed extra (or drop it) here.
 - README rewritten; methodology, metrics glossary, known limitations,
   screenshots.
+- Node is pinned to major version 26 (`ui/.nvmrc`, `engines: >=26 <27`,
+  `engine-strict`) in UI-1. When the README is rewritten, review whether to
+  widen that range so readers on another current LTS can run the UI.
 - `pyproject` version bump; annotated tag `v1.0.0` and GitHub Release.
 
 ## API gap analysis
@@ -250,7 +282,7 @@ runs row and PR 3 the comparison row; the case-detail filters remain.
 | Trace timeline | No endpoint; `trace.jsonl` exists only in the artifact directory | `GET /runs/{id}/trace` (optionally `?case_id=`) streams validated v2 events; 404 when absent; explicit "unsupported trace schema version" for legacy v1 (PR 1) |
 | Tool runs | No `tool_use` task type, executor, results storage or routes; tool suites are CLI-only | Task type + migration, builtin toolset only, results route (PR 2, done) |
 | Comparison | `BenchmarkComparisonService` (MCQ) has no route; RAG comparison is `scripts/compare_rag_runs` only; no tool comparison | One `GET /runs/compare?baseline=&candidate=` for all three families, reusing the existing services (PR 3, done; tool comparison included) |
-| New-run form (optional) | `POST /runs` and `POST /rag-runs` exist, but no catalog of allowed options (prompt versions, retrievers, embedding profiles, guardrail limits) | Small read-only options endpoint, added in step 3 only if the form is built |
+| New-run form (optional) | `POST /runs` and `POST /rag-runs` exist, but no catalog of allowed options (prompt versions, retrievers, embedding profiles, guardrail limits) | Not planned: the new-run form is outside `v1.0.0` |
 | All screens | Browser access blocked without CORS | CORS for the configured local UI origin only (PR 1) |
 
 ## Future work

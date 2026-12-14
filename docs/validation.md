@@ -4,6 +4,57 @@ This document summarizes completed software and local operational validation.
 The real-model results are small diagnostic smoke runs, not statistically
 sufficient model benchmarks.
 
+## Results UI scaffold checkpoint (2026-12-15)
+
+`feature/ui-scaffold` is UI-1 of [Roadmap](roadmap.md) step 3. See
+[Results UI](architecture.md#results-ui) for the design. The backend is
+unchanged apart from the OpenAPI export script; there is no migration.
+
+**Python** (3.12.10)
+- `ruff check .` passed.
+- Offline `pytest -q` (forced-offline Hugging Face variables): **4267 passed,
+  16 skipped**, against 4265 passed and 16 skipped on main. The two new tests
+  are in `tests/test_export_openapi.py`: the export is byte-identical across
+  calls, written with LF line endings, and contains the expected routes.
+
+**UI** (Node 26.13.1, npm 11.20.0)
+- `npm run lint` and `npm run typecheck` (`tsc -b`, strict) are clean.
+- `npm test` (Vitest): **25 passed** in 6 files, including 5 type tests, with
+  no type errors.
+
+| Area | Tests | What they check |
+|---|---|---|
+| App shell | 2 | Landmarks, skip link, menu order |
+| Routes | 8 | Every route and its `aria-current`, the `/` redirect, `/runs/42`, the compare panels, 404 |
+| Health indicator | 4 | Mocked fetch: pending, reachable, network error, 503 |
+| `QueryState` | 4 | Loading, error with retry, empty, ready |
+| Schema | 2 | The `openapi-typescript` header, every `openapi.json` path present in `schema.ts` |
+| Client types (`*.test-d.ts`) | 5 | Client typed as `Client<paths>`; `/health` data equal to the generated `HealthResponse`; `run_id: number`; an unknown path rejected; the `useQuery` result fits the `QueryState` pattern |
+
+- `npm run build`: JS 361 kB (gzip 113 kB), CSS 13 kB.
+
+**Manual proxy smoke** (API and `npm run dev` running locally)
+- `localhost:5173/health` returned `{"status":"ok"}`.
+- `/api/v1/runs` returned 200.
+- `/runs/42` returned the SPA HTML.
+
+**OpenAPI drift check**
+- In a clean Python 3.12 venv, installed with only the base dependencies and
+  `ui/openapi-constraints.txt`, the export matches the committed
+  `openapi.json`. Running the full CI `frontend` job sequence locally left no
+  diff.
+- **Negative test.** A temporary `drift_probe` field on `HealthResponse`,
+  followed by the export and `npm run gen:api`, made the CI step exit 1. The
+  diff showed the field in both `openapi.json` and `schema.ts`.
+- **Untracked file.** An untracked file under `ui/src/api` passed
+  `git diff --exit-code` (exit 0). The `git status --porcelain` check added to
+  the step caught it (exit 1).
+- Both probes were reverted, and the working tree was clean afterwards.
+
+**Not yet checked**
+- The CI run on GitHub, which runs after the push.
+- A browser check of the keyboard focus ring.
+
 ## Run comparison checkpoint (2026-12-14)
 
 `feature/api-run-comparison`: `GET /api/v1/runs/compare` for MCQ, RAG and

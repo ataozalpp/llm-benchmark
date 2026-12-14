@@ -91,6 +91,15 @@ jobs:
       - name: Generate API types
         run: npm run gen:api
 
+      # git diff shows changed tracked files; git status also catches new,
+      # untracked files under ui/src/api.
       - name: Check for OpenAPI drift
         working-directory: .
-        run: git diff --exit-code -- ui/src/api
+        run: |
+          git diff --exit-code -- ui/src/api
+          changes="$(git status --porcelain -- ui/src/api)"
+          if [ -n "$changes" ]; then
+            echo "Unexpected changes under ui/src/api:"
+            echo "$changes"
+            exit 1
+          fi

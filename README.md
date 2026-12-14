@@ -128,6 +128,9 @@ boundaries. Existing CLI and demo commands are unchanged.
   comparison of two completed runs.
 - Docker Compose PostgreSQL integration runtime and Ruff lint tooling for local
   development.
+- A read-only React results UI in `ui/`, still a scaffold: the app shell,
+  routes, an API status indicator and an API client typed from the generated
+  OpenAPI schema. See [Running the results UI](#running-the-results-ui).
 - Offline validation coverage and checkpoint history in [Validation](docs/validation.md).
 
 ## Architecture
@@ -167,8 +170,11 @@ deterministically by `sample_id`. It reports quality, format compliance,
 reliability, token usage, and latency separately at aggregate, category, and
 sample levels. Model differences are expected; provider and generation-policy
 differences are retained as interpretation context. No composite score is
-generated. The service has no FastAPI comparison route yet; see
-[Architecture](docs/architecture.md) and [Validation](docs/validation.md).
+generated. Over the API, `GET /api/v1/runs/compare?baseline=&candidate=`
+compares two completed MCQ, RAG or tool-use runs, and reports the reasons when
+the runs cannot be compared. See
+[Run comparison](docs/architecture.md#run-comparison) and
+[Validation](docs/validation.md).
 
 ## Installation
 
@@ -371,6 +377,66 @@ in a second shell with the same database URL to process queued runs:
 The bounded worker is appropriate for this POC but is not a production task
 queue. Runtime SQLite databases and generated benchmark artifacts must remain
 untracked.
+
+## Running the results UI
+
+`ui/` holds a read-only React results UI (Vite, TypeScript, Tailwind). Step 3
+of the [Roadmap](docs/roadmap.md) builds it in stages. So far it has the app
+shell, the routes `/runs`, `/runs/:runId`, `/compare`, `/datasets` and
+`/models` as empty pages, a 404 page and an API status indicator bound to
+`/health`. It needs Node.js 26 (`ui/.nvmrc`; `engine-strict` rejects other
+major versions) and npm.
+
+Run the API and the UI in two terminals:
+
+```powershell
+# Terminal 1: the API on 127.0.0.1:8000 (see Running the API locally)
+$env:LLM_BENCHMARK_DATABASE_URL = "sqlite:///runtime/api_runtime_dev.db"
+& ".\.venv\Scripts\python.exe" -m llm_benchmark.api
+
+# Terminal 2: the UI dev server on http://localhost:5173
+cd ui
+npm ci
+npm run dev
+```
+
+Open <http://localhost:5173>. The dev server forwards `/api` and `/health` to
+`http://127.0.0.1:8000`. Set `VITE_PROXY_TARGET` before `npm run dev` to forward
+them to a different API address.
+
+**How the UI reaches the API, and where CORS applies:**
+
+- **Proxy (default).** `VITE_API_BASE` is unset, so the browser sends every
+  request to its own origin (`http://localhost:5173`) and Vite forwards it. The
+  browser never makes a cross-origin request, so the API's CORS policy is not
+  involved.
+- **Direct.** Set `VITE_API_BASE` (for example
+  `$env:VITE_API_BASE = "http://127.0.0.1:8000"` before `npm run dev`). The
+  browser then calls the API across origins, and the UI's origin must be listed
+  in `LLM_BENCHMARK_CORS_ORIGINS`. The default, `http://localhost:5173`,
+  matches the dev server, which always runs on `localhost:5173`
+  (`strictPort`). `http://127.0.0.1:5173` counts as a different origin and
+  would have to be added. `VITE_API_BASE` is read at build time, so it has to
+  be set before `npm run dev` or `npm run build` runs.
+
+Other commands, run in `ui/`: `npm run lint`, `npm run typecheck`, `npm test`
+(Vitest, including the type tests in `*.test-d.ts`) and `npm run build`
+(output in `ui/dist/`).
+
+**API types are generated, never hand-written.** `ui/src/api/openapi.json` is
+exported from the FastAPI app without starting a server.
+`ui/src/api/schema.ts` is generated from it with `openapi-typescript`. Both
+files are committed. After a change to an API route or model, regenerate them:
+
+```powershell
+python -m scripts.export_openapi   # from the repository root
+cd ui; npm run gen:api
+```
+
+CI regenerates both files and fails if they differ from the committed ones.
+The export is pinned to the FastAPI and Pydantic versions in
+`ui/openapi-constraints.txt`. When you upgrade those packages, update that
+file and the schema in the same commit.
 
 ## Running the API with Docker
 
@@ -772,15 +838,19 @@ Historical local-model and reasoning calibration results are recorded in
 and do not establish statistical model quality, general provider reliability,
 or production readiness.
 
-The strict framework-independent comparison service is complete but has no API
-route yet. The bounded queued-run worker is also implemented. Suggested next
-increments are authentication/authorization and explicit worker reliability
-policies only after the current contracts stabilize. Comparison API, leases,
+Run comparison is available over the API as `GET /api/v1/runs/compare` for
+MCQ, RAG and tool-use runs. The bounded queued-run worker is also implemented.
+Suggested next increments are authentication/authorization and explicit worker
+reliability policies, only after the current contracts stabilize. Leases,
 heartbeat/stale recovery, retry/resume, pricing, and additional deterministic
 task families remain future work.
 
 The step-by-step plan, phase status, and branch/PR workflow are in
-[Roadmap](docs/roadmap.md). CI (`.github/workflows/ci.yml`) runs `ruff check .`
-and the offline `pytest -q` suite on every pull request and on `main`.
+[Roadmap](docs/roadmap.md). CI (`.github/workflows/ci.yml`) runs on every pull
+request and on `main`, in two jobs:
+
+- **Python:** `ruff check .` and the offline `pytest -q` suite.
+- **Frontend:** lint, typecheck, tests and build for `ui/`, plus the OpenAPI
+  drift check.
 
 No project license has been selected yet.

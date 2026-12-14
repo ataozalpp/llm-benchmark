@@ -1,0 +1,53 @@
+@import "tailwindcss";
+
+/* Design tokens. Tailwind derives utilities from them (bg-surface, text-muted,
+   border-line, font-mono, rounded-panel, ...); components use only these. */
+@theme {
+  --color-*: initial;
+  --color-bg: #111614;
+  --color-surface: #161c1a;
+  --color-raised: #1b2220;
+  --color-line: #26302c;
+  --color-text: #e6ece9;
+  --color-muted: #9aa6a1;
+  /* Data roles: blue/orange stay distinct under red-green colour blindness and
+     carry no good/bad meaning. Status colours are separate. */
+  --color-baseline: #e2a65a;
+  --color-candidate: #7db4f0;
+  --color-ok: #6fcbaa;
+  --color-danger: #e5796b;
+  --color-transparent: transparent;
+  --color-current: currentColor;
+
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, monospace;
+
+  --radius-panel: 0.875rem;
+  --radius-pill: 9999px;
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+    background-color: var(--color-bg);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Keyboard focus is always visible; pointer focus stays quiet. The ring is
+     neutral so it never reads as a data or status colour. */
+  :focus-visible {
+    outline: 2px solid var(--color-text);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      transition-duration: 0.01ms !important;
+      animation-duration: 0.01ms !important;
+    }
+  }
+}

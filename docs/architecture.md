@@ -58,6 +58,8 @@ The implementation currently provides two execution paths:
 | Tool suite files | `src/llm_benchmark/tool_use/suite_file.py` | Strict `tool_suite_json_v1` loader shared by CLI `suite_path` configs and uploaded tool suites |
 | Tool API runs | `src/llm_benchmark/tool_use/run_resolution.py`, `run_preflight.py`, `application.py`, `api/tool_run_routes.py` | Registered tool-use runs with the built-in local toolset: resolution, bounded preflight, worker lifecycle with per-case persistence, results route |
 | Run artifact reader | `src/llm_benchmark/run_artifacts.py` | Read `environment.json`, `manifest.json` and `trace.jsonl` of an API run with path containment and size limits |
+| Results UI | `ui/` (`src/api/`, `src/app/`, `src/components/`, `src/pages/`) | Read-only React app over the read API, with an API client typed from the generated OpenAPI schema; see [Results UI](#results-ui) |
+| OpenAPI export | `scripts/export_openapi.py` | Write `ui/src/api/openapi.json` from `create_app().openapi()` without a server or database |
 
 ## Overall architecture
 
@@ -1430,6 +1432,62 @@ need two schema-version-3 summaries, otherwise `status: value_missing`.
 Status transitions list the case IDs per `from_status` → `to_status`. There
 is no pagination: API runs are capped at 100 cases by preflight, and the
 `divergent` flag is the filter.
+
+## Results UI
+
+`ui/` is a read-only React app (Vite, TypeScript in strict mode, Tailwind,
+React Router, TanStack Query) for the routes above. It never submits runs; the
+new-run form is outside `v1.0.0`. UI-1 sets up the app shell:
+
+- a top menu with Runs, Compare, Datasets and Models;
+- the routes `/runs`, `/runs/:runId`, `/compare`, `/datasets` and `/models` as
+  empty page skeletons, plus a 404 page;
+- an API status indicator that polls `GET /health` every 15 seconds;
+- a shared pattern for the loading, error and empty states (`QueryState`).
+
+The screens are filled in steps UI-2 to UI-5 (see
+[Roadmap](roadmap.md#step-3--featureresults-ui-phase-17)).
+
+### Type flow
+
+API types reach the UI only through generation; there are no hand-written API
+types.
+
+```text
+Pydantic response models (src/llm_benchmark/api/)
+  -> create_app(...).openapi()            scripts/export_openapi.py, no server, no DB
+  -> ui/src/api/openapi.json              committed, LF
+  -> ui/src/api/schema.ts                 openapi-typescript (npm run gen:api), committed
+  -> createClient<paths>()                openapi-fetch, ui/src/api/client.ts
+  -> useQuery(...)                        TanStack Query in components
+```
+
+Components read response types from `components["schemas"][...]` in
+`schema.ts`. A request to a path that is not in the schema does not compile
+(`src/api/client.test-d.ts`). The strict models with discriminator mappings
+described in [Read API for the results UI](#read-api-for-the-results-ui) are
+what keep `any` out of `schema.ts`.
+
+**Drift check.** The CI `frontend` job installs the backend with the FastAPI,
+Pydantic and Starlette versions pinned in `ui/openapi-constraints.txt`. It then
+re-runs the export and `npm run gen:api`, and fails if anything under
+`ui/src/api` differs from the commit. Both changed files and untracked files
+count. An API model change therefore has to ship with the regenerated schema.
+
+### How the UI reaches the API
+
+The API base is `VITE_API_BASE`, read at build time. When it is unset, the
+client uses the page's own origin. In development the Vite server on
+`http://localhost:5173` forwards `/api` and `/health` to `VITE_PROXY_TARGET`
+(default `http://127.0.0.1:8000`). The browser then makes only same-origin
+requests, so [CORS](#cors) is not involved.
+
+With `VITE_API_BASE` set to the API address, the browser calls the API across
+origins, and the UI's origin must be in `LLM_BENCHMARK_CORS_ORIGINS`. The
+default, `http://localhost:5173`, matches the dev server, which runs with
+`strictPort`. `127.0.0.1:5173` is a different origin.
+
+A Compose `ui` service bound to `127.0.0.1` is planned for UI-5.
 
 ## Tool-use API runs
 

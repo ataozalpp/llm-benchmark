@@ -4,6 +4,101 @@ This document summarizes completed software and local operational validation.
 The real-model results are small diagnostic smoke runs, not statistically
 sufficient model benchmarks.
 
+## Results UI scaffold checkpoint (2026-12-15)
+
+`feature/ui-scaffold` is UI-1 of [Roadmap](roadmap.md) step 3. See
+[Results UI](architecture.md#results-ui) for the design. The backend is
+unchanged apart from the OpenAPI export script; there is no migration.
+
+**Python** (3.12.10)
+- `ruff check .` passed.
+- Offline `pytest -q` (forced-offline Hugging Face variables): **4267 passed,
+  16 skipped**, against 4265 passed and 16 skipped on main. The two new tests
+  are in `tests/test_export_openapi.py`: the export is byte-identical across
+  calls, written with LF line endings, and contains the expected routes.
+
+**UI** (Node 26.13.1, npm 11.20.0)
+- `npm run lint` and `npm run typecheck` (`tsc -b`, strict) are clean.
+- `npm test` (Vitest): **25 passed** in 6 files, including 5 type tests, with
+  no type errors.
+
+| Area | Tests | What they check |
+|---|---|---|
+| App shell | 2 | Landmarks, skip link, menu order |
+| Routes | 8 | Every route and its `aria-current`, the `/` redirect, `/runs/42`, the compare panels, 404 |
+| Health indicator | 4 | Mocked fetch: pending, reachable, network error, 503 |
+| `QueryState` | 4 | Loading, error with retry, empty, ready |
+| Schema | 2 | The `openapi-typescript` header, every `openapi.json` path present in `schema.ts` |
+| Client types (`*.test-d.ts`) | 5 | Client typed as `Client<paths>`; `/health` data equal to the generated `HealthResponse`; `run_id: number`; an unknown path rejected; the `useQuery` result fits the `QueryState` pattern |
+
+- `npm run build`: JS 361 kB (gzip 113 kB), CSS 13 kB.
+
+**Manual proxy smoke** (API and `npm run dev` running locally)
+- `localhost:5173/health` returned `{"status":"ok"}`.
+- `/api/v1/runs` returned 200.
+- `/runs/42` returned the SPA HTML.
+
+**OpenAPI drift check**
+- In a clean Python 3.12 venv, installed with only the base dependencies and
+  `ui/openapi-constraints.txt`, the export matches the committed
+  `openapi.json`. Running the full CI `frontend` job sequence locally left no
+  diff.
+- **Negative test.** A temporary `drift_probe` field on `HealthResponse`,
+  followed by the export and `npm run gen:api`, made the CI step exit 1. The
+  diff showed the field in both `openapi.json` and `schema.ts`.
+- **Untracked file.** An untracked file under `ui/src/api` passed
+  `git diff --exit-code` (exit 0). The `git status --porcelain` check added to
+  the step caught it (exit 1).
+- Both probes were reverted, and the working tree was clean afterwards.
+
+**GitHub CI:** both jobs (`lint-and-test` and `frontend`) passed on the pushed
+branch.
+
+**Maintainer's manual browser check** (API and `npm run dev`). All of these
+passed:
+- the menu and its active link;
+- the tab title on every page;
+- the skip link;
+- keyboard focus with Tab;
+- the API indicator: reachable, unreachable when the API is stopped, and back
+  to reachable when it is restarted;
+- the 404 page.
+
+The check found one defect: the skip link overlapped the logo with a
+transparent background. `focus:not-sr-only` reset its padding to 0, so only the
+glyph boxes were filled. It is now an opaque pill (`bg-raised`, a
+`--color-text` border, padding, `z-50`). It sits above the viewport and moves
+to the top-left corner of the header when it receives focus.
+
+**Token change (same PR):**
+- `--color-candidate` changed from green `#6FCBAA` to blue `#7DB4F0`.
+  Blue/orange stays distinct under red-green colour blindness and carries no
+  good/bad meaning.
+- The green moved to a new `--color-ok`, used only for healthy or successful
+  states such as the API-reachable dot.
+- The focus ring is now neutral (`--color-text`, 2px, 2px offset) instead of a
+  data colour.
+- The 404 link uses `text-text` instead of the candidate colour.
+- A test pins the indicator dots: `bg-ok` when reachable, `bg-danger` when
+  unreachable.
+
+WCAG contrast ratios, computed with the relative-luminance formula:
+
+| Colour | on raised `#1B2220` | on surface `#161C1A` | on bg `#111614` | Requirement |
+|---|---|---|---|---|
+| candidate `#7DB4F0` | 7.45 | 7.95 | 8.41 | 4.5:1 (text) |
+| focus ring `#E6ECE9` | 13.53 | 14.43 | 15.27 | 3:1 (non-text) |
+| baseline `#E2A65A` | 7.59 | 8.09 | 8.56 | 4.5:1 |
+| ok `#6FCBAA` | 8.33 | 8.89 | 9.40 | 3:1 (dot) |
+
+Baseline and candidate have almost the same luminance (1.02:1), so they differ
+by hue only. Screens must therefore label them in text as well, as the compare
+panels already do.
+
+After the change, lint and typecheck were clean, `npm test` passed 25 tests,
+and the build succeeded (CSS 15 kB). The new skip link has not been checked in
+a browser yet.
+
 ## Run comparison checkpoint (2026-12-14)
 
 `feature/api-run-comparison`: `GET /api/v1/runs/compare` for MCQ, RAG and

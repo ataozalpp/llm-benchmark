@@ -48,6 +48,14 @@ python -m llm_benchmark.worker                # separate process that executes q
 docker compose up                             # postgres + migrate + api + worker
 ```
 
+Results UI (`ui/`, Node 26 + npm, read-only React app):
+
+```powershell
+cd ui; npm ci; npm run dev                    # http://localhost:5173, proxies /api and /health to 127.0.0.1:8000
+npm run lint; npm run typecheck; npm test; npm run build
+python -m scripts.export_openapi; cd ui; npm run gen:api   # after any API model change; CI fails on drift
+```
+
 ## Architecture
 
 Four independent evaluation families share conventions but not execution paths:
@@ -76,7 +84,7 @@ Full plan and phase status: `docs/roadmap.md`.
 
 - One roadmap step = one branch from `main` (`feature/…`, `chore/…`, `release/…`) = one PR, squash-merged.
 - Claude codes, tests, commits, and pushes (announce before pushing; `gh` is not installed). The maintainer opens the PR on GitHub web and merges. After a push, give the compare link `https://github.com/ataozalpp/llm-benchmark/compare/main...<branch>?expand=1`, a PR title, and a description with the checklist from `docs/roadmap.md`.
-- CI (`.github/workflows/ci.yml`: ruff + offline pytest) is the merge gate; migrations additionally need local PostgreSQL tests, API/worker changes a Docker Compose smoke.
+- CI (`.github/workflows/ci.yml`: Python job with ruff + offline pytest; frontend job for `ui/` with lint, typecheck, Vitest, build and an OpenAPI drift check) is the merge gate; migrations additionally need local PostgreSQL tests, API/worker changes a Docker Compose smoke.
 - After merge: `git switch main && git pull`, then `git branch -D <branch>` (squash makes `-d` refuse).
 
 ## Docs

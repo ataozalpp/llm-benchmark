@@ -32,6 +32,8 @@ test("shows the API as reachable when /health returns ok", async () => {
 
   expect(await screen.findByText("API reachable")).toBeInTheDocument();
   expect(indicator()).toHaveAttribute("data-state", "success");
+  // Status colour, not the candidate data colour.
+  expect(indicator().querySelector("[aria-hidden]")).toHaveClass("bg-ok");
   const request = fetchMock.mock.calls[0]?.[0];
   expect(request?.method).toBe("GET");
   expect(new URL(request?.url ?? "").pathname).toBe("/health");
@@ -43,6 +45,7 @@ test("shows the API as unreachable when the request fails", async () => {
 
   expect(await screen.findByText("API unreachable")).toBeInTheDocument();
   expect(indicator()).toHaveAttribute("data-state", "error");
+  expect(indicator().querySelector("[aria-hidden]")).toHaveClass("bg-danger");
 });
 
 test("shows the API as unreachable when /health returns an error status", async () => {

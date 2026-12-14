@@ -10,8 +10,11 @@
   --color-line: #26302c;
   --color-text: #e6ece9;
   --color-muted: #9aa6a1;
+  /* Data roles: blue/orange stay distinct under red-green colour blindness and
+     carry no good/bad meaning. Status colours are separate. */
   --color-baseline: #e2a65a;
-  --color-candidate: #6fcbaa;
+  --color-candidate: #7db4f0;
+  --color-ok: #6fcbaa;
   --color-danger: #e5796b;
   --color-transparent: transparent;
   --color-current: currentColor;
@@ -32,9 +35,10 @@
     -webkit-font-smoothing: antialiased;
   }
 
-  /* Keyboard focus is always visible; pointer focus stays quiet. */
+  /* Keyboard focus is always visible; pointer focus stays quiet. The ring is
+     neutral so it never reads as a data or status colour. */
   :focus-visible {
-    outline: 2px solid var(--color-candidate);
+    outline: 2px solid var(--color-text);
     outline-offset: 2px;
   }
 

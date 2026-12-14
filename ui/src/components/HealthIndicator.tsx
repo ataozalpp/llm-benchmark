@@ -6,7 +6,7 @@ export const HEALTH_REFETCH_MS = 15_000;
 
 const STATES = {
   pending: { label: "Checking API…", dot: "bg-muted animate-pulse" },
-  success: { label: "API reachable", dot: "bg-candidate" },
+  success: { label: "API reachable", dot: "bg-ok" },
   error: { label: "API unreachable", dot: "bg-danger" },
 } as const;
 

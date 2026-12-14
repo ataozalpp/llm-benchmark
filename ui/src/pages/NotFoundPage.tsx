@@ -9,7 +9,7 @@ export function NotFoundPage() {
       <PageHeader title="Page not found" />
       <p className="text-sm text-muted">
         Nothing lives at <code className="font-mono text-text">{pathname}</code>.{" "}
-        <Link to="/runs" className="text-candidate underline underline-offset-4">
+        <Link to="/runs" className="text-text underline underline-offset-4">
           Go to runs
         </Link>
       </p>

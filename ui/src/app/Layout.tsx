@@ -16,10 +16,13 @@ function navLinkClass({ isActive }: { isActive: boolean }): string {
 
 export function Layout() {
   return (
-    <div className="min-h-dvh">
+    <div className="relative min-h-dvh">
+      {/* Kept above the viewport until focused, then shown over the header's
+          top-left corner with an opaque fill. (sr-only + focus:not-sr-only reset
+          the padding to 0, so the logo showed through.) */}
       <a
         href="#main"
-        className="sr-only rounded-pill bg-raised px-4 py-2 text-sm focus:not-sr-only focus:absolute focus:left-4 focus:top-3 focus:z-10"
+        className="absolute left-4 top-3 z-50 inline-block -translate-y-[300%] rounded-pill border border-text bg-raised px-4 py-2 text-sm font-medium text-text shadow-lg focus:translate-y-0"
       >
         Skip to content
       </a>

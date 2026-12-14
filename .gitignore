@@ -33,6 +33,12 @@ build/
 dist/
 *.egg-info/
 
+# Results UI (ui/)
+ui/node_modules/
+ui/dist/
+ui/coverage/
+*.tsbuildinfo
+
 # Editors and operating system
 .vscode/
 .idea/

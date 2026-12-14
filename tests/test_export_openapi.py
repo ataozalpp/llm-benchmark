@@ -35,4 +35,3 @@ def test_export_contains_routes_the_ui_reads() -> None:
     assert "/api/v1/runs" in paths
     assert "/api/v1/runs/compare" in paths
     assert render_openapi(document) == render_openapi(build_openapi())
-

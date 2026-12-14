@@ -170,8 +170,11 @@ deterministically by `sample_id`. It reports quality, format compliance,
 reliability, token usage, and latency separately at aggregate, category, and
 sample levels. Model differences are expected; provider and generation-policy
 differences are retained as interpretation context. No composite score is
-generated. The service has no FastAPI comparison route yet; see
-[Architecture](docs/architecture.md) and [Validation](docs/validation.md).
+generated. Over the API, `GET /api/v1/runs/compare?baseline=&candidate=`
+compares two completed MCQ, RAG or tool-use runs, and reports the reasons when
+the runs cannot be compared. See
+[Run comparison](docs/architecture.md#run-comparison) and
+[Validation](docs/validation.md).
 
 ## Installation
 
@@ -835,10 +838,10 @@ Historical local-model and reasoning calibration results are recorded in
 and do not establish statistical model quality, general provider reliability,
 or production readiness.
 
-The strict framework-independent comparison service is complete but has no API
-route yet. The bounded queued-run worker is also implemented. Suggested next
-increments are authentication/authorization and explicit worker reliability
-policies only after the current contracts stabilize. Comparison API, leases,
+Run comparison is available over the API as `GET /api/v1/runs/compare` for
+MCQ, RAG and tool-use runs. The bounded queued-run worker is also implemented.
+Suggested next increments are authentication/authorization and explicit worker
+reliability policies, only after the current contracts stabilize. Leases,
 heartbeat/stale recovery, retry/resume, pricing, and additional deterministic
 task families remain future work.
 

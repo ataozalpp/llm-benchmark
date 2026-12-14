@@ -1,0 +1,10 @@
+# Pins the packages that shape the generated OpenAPI document, so the CI
+# drift check compares against the same output as a local export.
+# Only the "frontend" CI job uses this file; pyproject.toml ranges are unchanged.
+# When upgrading any of these, regenerate the schema in the same commit:
+#   python -m scripts.export_openapi
+#   cd ui; npm run gen:api
+fastapi==0.119.1
+pydantic==2.13.4
+pydantic-core==2.46.4
+starlette==0.48.0

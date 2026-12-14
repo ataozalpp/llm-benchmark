@@ -25,5 +25,7 @@ export default defineConfig({
     setupFiles: ["./src/test/setup.ts"],
     restoreMocks: true,
     unstubGlobals: true,
+    // Also run the *.test-d.ts type tests (src/api/client.test-d.ts).
+    typecheck: { enabled: true, tsconfig: "./tsconfig.app.json" },
   },
 });
